@@ -136,6 +136,17 @@ public sealed partial class MainViewModel : ObservableObject
     // True after a header was borrowed and not yet saved (the document itself is unedited, but the file isn't).
     private bool _unsavedHeaderFix;
 
+    /// <summary>The open file was encrypted by ransomware: offers to recover it with a reference photo's tables.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(UseReferencePhotoCommand))]
+    private bool _canUseReferencePhoto;
+
+    // The encrypted file's bytes, kept so it can be recovered again with a reference photo.
+    private (byte[] Bytes, StopDjvuInfo Info)? _ransomed;
+
+    // The open recovery window; closed when another file is loaded, so its results can't replace that file.
+    private RansomRecoveryWindow? _ransomWindow;
+
     public ObservableCollection<IssueItem> Issues { get; } = [];
 
     public bool HasErrorDetail => !string.IsNullOrEmpty(ErrorDetail);
@@ -969,13 +980,28 @@ public sealed partial class MainViewModel : ObservableObject
         CanBorrowHeader = false;
         ErrorDetail = null;
         _unsavedHeaderFix = false;
+        CanUseReferencePhoto = false;
+        _ransomed = null;
+        var oldRansomWindow = _ransomWindow;
+        _ransomWindow = null;
+        oldRansomWindow?.Close();
         try
         {
+            var bytes = await Task.Run(() => File.ReadAllBytes(path));
+
+            // Checked before decoding: the decoder can't use the encrypted header, and a picture appended
+            // after the original one (a preview) could otherwise be shown as if it were the photo.
+            if (RansomwareDetector.DetectStopDjvu(bytes) is { } stop)
+            {
+                await RecoverRansomedAsync(path, bytes, stop, null);
+                return;
+            }
+
             // Decode and do the first full render on a worker thread so the window stays responsive.
             var (doc, decodeMs, renderMs) = await Task.Run(() =>
             {
                 var watch = Stopwatch.StartNew();
-                var loaded = JpegDocument.Load(path);
+                var loaded = JpegDocument.Decode(bytes);
                 long decoded = watch.ElapsedMilliseconds;
                 loaded.EnsureRendered();
                 loaded.FindBadMcus(); // cached; the UI thread then gets it for free
@@ -1034,6 +1060,158 @@ public sealed partial class MainViewModel : ObservableObject
         {
             return false;
         }
+    }
+
+    // ---- Ransomware ----------------------------------------------------------------------------------------------
+
+    private const string RansomExplanation =
+        "This file was encrypted by the STOP/Djvu ransomware. Only its first 150 KiB are encrypted: that is where the " +
+        "header and the top of the picture were. The rest of the image data is intact, but it can only be decoded with " +
+        "the right tables.\n\n" +
+        "Choose a reference photo from the same camera or phone, taken with the same settings: its tables and picture " +
+        "size are then used.";
+
+    /// <summary>
+    /// Recovers the readable part of a ransomware-encrypted file in a progress window: first with the standard
+    /// tables (or the tables of <paramref name="referencePath"/>), then again with each reference photo the user
+    /// selects there, until the window is closed. The latest successful result is shown.
+    /// </summary>
+    private async Task RecoverRansomedAsync(string path, byte[] bytes, StopDjvuInfo info, string? referencePath)
+    {
+        _ransomed = (bytes, info);
+        CanUseReferencePhoto = true;
+
+        var window = new RansomRecoveryWindow { Owner = Application.Current.MainWindow };
+        _ransomWindow = window;
+        bool closed = false;
+        window.Closed += (_, _) => closed = true;
+        window.Show();
+        string busyText = BusyText;
+        try
+        {
+            string? reference = referencePath;
+            while (true)
+            {
+                IsBusy = true;
+                BusyText = "Decoding the readable part of the picture…";
+                try
+                {
+                    await RunRecoveryAsync(window, path, bytes, info, reference);
+                }
+                finally
+                {
+                    IsBusy = false;
+                    BusyText = busyText;
+                }
+
+                // Let the user look at the result and pick a reference photo, or close the window.
+                string? chosen = null;
+                while (chosen == null)
+                {
+                    if (!await window.WaitForChoiceAsync())
+                        return;
+                    chosen = ChooseReferencePhoto(window, path);
+                }
+
+                reference = chosen;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (Document == null && _ransomWindow == window)
+                ShowRansomError(path, "Decoding was cancelled.");
+        }
+        finally
+        {
+            if (_ransomWindow == window)
+                _ransomWindow = null;
+            if (!closed)
+                window.Close();
+        }
+    }
+
+    private async Task RunRecoveryAsync(RansomRecoveryWindow window, string path, byte[] bytes, StopDjvuInfo info, string? referencePath)
+    {
+        string? referenceName = referencePath == null ? null : Path.GetFileName(referencePath);
+        window.BeginRun(referenceName == null
+            ? "Trying the standard decoding tables at every position after the encrypted part…"
+            : $"Decoding with the tables of {referenceName}…");
+        var progress = window.Progress;
+        var token = window.Token;
+        try
+        {
+            var (doc, notes) = await Task.Run(() =>
+            {
+                byte[]? reference = referencePath == null ? null : File.ReadAllBytes(referencePath);
+                var result = RansomRecovery.Recover(bytes, info, reference, referenceName, progress, token);
+                var recovered = JpegDocument.Decode(result.Jpeg);
+                token.ThrowIfCancellationRequested();
+                recovered.EnsureRendered();
+                recovered.FindBadMcus(); // cached; the UI thread then gets it for free
+                return (recovered, result.Notes);
+            }, token);
+
+            if (_ransomWindow != window)
+                return; // another file was opened meanwhile
+            ShowDocument(path, doc, notes);
+            CanUseReferencePhoto = true;
+            _unsavedHeaderFix = true;
+            OnPropertyChanged(nameof(Title));
+            StatusMessage = "Encrypted by ransomware: the readable part was decoded. Save to keep it.";
+            window.ShowOutcome("The picture was decoded successfully.", referenceName == null
+                ? "The top part of the picture was in the encrypted area and is lost (shown grey). The decoding tables, " +
+                  "the picture height and the colours had to be guessed, so the colours might not be perfect.\n\n" +
+                  "To correct them, select a reference photo: another photo from the same camera or phone, taken with the " +
+                  "same settings. The details are listed under Problems."
+                : $"Decoded with the tables and picture size of {referenceName}. The top part of the picture was in the " +
+                  "encrypted area and is lost (shown grey). If the colours still look wrong, try another photo from the " +
+                  "same camera or phone.");
+        }
+        catch (Exception ex) when (ex is JpegFormatException or JpegEncodeException or IOException or UnauthorizedAccessException)
+        {
+            if (_ransomWindow != window)
+                return;
+            if (Document == null)
+                ShowRansomError(path, ex.Message);
+            window.ShowOutcome(
+                referenceName == null
+                    ? "The picture could not be decoded with the standard tables."
+                    : $"The picture could not be decoded with the tables of {referenceName}.",
+                ex.Message + "\n\nSelect a reference photo from the same camera or phone (or from the app the picture " +
+                "was saved with) to try its tables.");
+        }
+    }
+
+    private static string? ChooseReferencePhoto(Window owner, string damagedPath)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Choose a photo from the same camera or phone, taken with the same settings",
+            Filter = "JPEG images|*.jpg;*.jpeg;*.jpe;*.jfif|All files|*.*",
+            InitialDirectory = Path.GetDirectoryName(damagedPath),
+        };
+        return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
+    }
+
+    private void ShowRansomError(string path, string message)
+    {
+        FilePath = path;
+        Document = null;
+        Issues.Clear();
+        ErrorMessage = $"Cannot open {Path.GetFileName(path)}\n\nIt was encrypted by ransomware (STOP/Djvu).";
+        ErrorDetail = RansomExplanation + "\n\n" + message;
+    }
+
+    /// <summary>After a failed or cancelled recovery: tries again, starting with a reference photo.</summary>
+    [RelayCommand(CanExecute = nameof(CanUseReferencePhoto))]
+    private async Task UseReferencePhoto()
+    {
+        if (_ransomed is not { } ransomed || FilePath is not { } path)
+            return;
+        if (Document?.IsModified == true && !ConfirmDiscardChanges())
+            return;
+        if (ChooseReferencePhoto(Application.Current.MainWindow, path) is { } reference)
+            await RecoverRansomedAsync(path, ransomed.Bytes, ransomed.Info, reference);
     }
 
     // ---- Borrowing a header from other pictures ---------------------------------------------------------------
