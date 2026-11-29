@@ -254,6 +254,9 @@
                         <Button Content="Borrow header from other picture(s)…" Command="{Binding BorrowHeaderCommand}"
                                 Visibility="{Binding CanBorrowHeader, Converter={StaticResource BoolToVisibility}}"
                                 HorizontalAlignment="Left" Margin="0,14,0,0" Padding="14,6" FontSize="13" />
+                        <Button Content="Select reference photo…" Command="{Binding UseReferencePhotoCommand}"
+                                Visibility="{Binding CanUseReferencePhoto, Converter={StaticResource BoolToVisibility}}"
+                                HorizontalAlignment="Left" Margin="0,14,0,0" Padding="14,6" FontSize="13" />
                     </StackPanel>
                 </Border>
             </StackPanel>
