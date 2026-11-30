@@ -10,8 +10,7 @@ This guide explains why a JPEG that looks ruined can often be repaired, and how 
 - [Colours and garbage rows: Fix section colours](#colours-and-garbage-rows-fix-section-colours)
 - [Repairing by hand](#repairing-by-hand)
 - [Bad MCUs and marks](#bad-mcus-and-marks)
-- [Damaged headers](#damaged-headers)
-- [Pictures encrypted by ransomware](#pictures-encrypted-by-ransomware)
+- [Damaged headers and ransomware](#damaged-headers-and-ransomware)
 - [Saving](#saving)
 - [Controls](#controls)
 - [Tips](#tips)
@@ -165,64 +164,71 @@ not all of it, and now and then it flags a good MCU in a busy part of the pictur
 the panel) to mark the selected MCU as bad or not bad. A red MCU whose picture still looks fine can also be marked not bad, so it is used
 like a good one.
 
-## Damaged headers
+## Damaged headers and ransomware
 
-If the header is damaged, the picture cannot be shown at all. Click **Borrow header from other picture(s)…** and
-choose an intact picture, ideally from the same camera with the same settings.
+The header is the small part at the start of the file that says how big the picture is and how to decode it. If it
+is damaged or missing, the picture can't be shown as it is. Often the picture itself is still there, though, and
+JPEG Repair Shop can rebuild the header for it.
 
-## Pictures encrypted by ransomware
+This also works for photos encrypted by ransomware that only scrambles the start of each file, such as
+**STOP/Djvu**: to JPEG Repair Shop, that is just a header (and the top of the picture) that is missing.
 
-Some ransomware, notably **STOP/Djvu**, encrypts only the first 150 KiB of each file and leaves the rest as it was.
-In a photo, those first 150 KiB hold the header and the top of the picture. The rest of the image data is intact,
-and JPEG Repair Shop can decode it again. The top of the picture is lost: how much depends on the file size, from
-a thin strip in a large photo to a third or more in a small one.
-
-> First check whether the files can be decrypted. If the attack used an "offline key", Emsisoft's free STOP Djvu
-> decryptor can restore the whole file. Keep the encrypted files either way: JPEG Repair Shop never changes them.
+> For ransomware, first check whether the files can be decrypted. If the attack used an "offline key", Emsisoft's
+> free STOP Djvu decryptor can restore the whole file. Keep the encrypted files either way: JPEG Repair Shop never
+> changes them.
 
 ### 1. Open the picture
 
-Open the encrypted file as usual. JPEG Repair Shop recognises the encryption and searches for how the image data
-was stored, trying the standard decoding tables at every position after the encrypted part. This takes a few
-seconds:
+Open the file as usual. JPEG Repair Shop notices that the header is broken (or that the file was encrypted) and
+rebuilds it: it keeps whatever is still readable, fills in the rest with the settings almost every camera and phone
+uses, and tries out picture layouts until the picture decodes cleanly. This usually takes a few seconds:
 
-![The "Encrypted by ransomware" window while it searches, with a progress bar](images/ransomware-searching.png)
+![The recovery window while it searches, with a progress bar](images/ransomware-searching.png)
 
-When it is done, the window says the picture was decoded and the recovered picture appears behind it. The lost top
-is grey:
+When it is done, the window says the picture was decoded and the picture appears behind it:
 
 ![The window after decoding: "The picture was decoded successfully", with Select reference photo… and Close](images/ransomware-decoded.png)
 
-The shapes are right, but the brightness, contrast and colours had to be guessed: the encrypted part held the
-values the rest of the picture is measured from. The details of what was found and guessed are listed under
-**Problems**.
+What you get depends on how much was lost:
 
-If the picture can't be decoded at all, it was probably saved by an app (an editor or a messaging app) that
-uses its own decoding tables instead of the standard ones. A reference photo from the same app can help then.
+- **Only the header is damaged**: the whole picture comes back. If parts of the header had to be guessed, the
+  contrast or colours may be slightly off.
+- **The start of the picture is gone too** (always the case with ransomware, which encrypts the first 150 KiB):
+  the top of the picture is lost and shown grey. How much depends on the file size, from a thin strip in a large
+  photo to a third or more in a small one. The brightness and colours have to be guessed as well.
+
+Any other damage further on in the picture is left as it is, so you can repair it with the usual tools afterwards.
+What was found and what was guessed is listed under **Problems**.
+
+If the picture can't be decoded at all, it was probably saved by an app (an editor or a messaging app) that uses
+its own settings instead of the usual ones. A reference photo from the same app can help then.
 
 ### 2. Select a reference photo
 
 Click **Select reference photo…** and choose an intact photo from the **same camera or phone, taken with the same
 settings** (picture size and quality): for example another photo from the same day that was backed up or shared
-before the attack. JPEG Repair Shop decodes the picture again with that photo's tables and picture size, which
-gives the right contrast and fine detail, and usually the right colours.
+earlier. JPEG Repair Shop decodes the picture again with that photo's settings, which gives the right contrast and
+fine detail, and usually the right colours.
 
-The example below is a small picture (1600 × 1200 pixels, under 0.5 MB), so the encrypted 150 KiB is a large part
-of it and about a third of the picture is lost. Photos from modern cameras and phones are usually several MB, and
-there the same 150 KiB is only a thin strip at the top.
+The example below is a small encrypted picture (1600 × 1200 pixels, under 0.5 MB), so the encrypted 150 KiB is a
+large part of it and about a third of the picture is lost. Photos from modern cameras and phones are usually
+several MB, and there the same 150 KiB is only a thin strip at the top.
 
 Here is the example after selecting a reference photo, next to the original picture before it was encrypted:
 
 ![Left: the original picture. Right: the encrypted copy recovered with a reference photo: the same picture and colours, except for the top third, which was in the encrypted part and is grey](images/ransomware-compare.jpg)
 
 You can try several reference photos one after another; the window stays open until you close it. If you don't
-have one, the guessed version from step 1 is often usable as it is.
+have one, the result from step 1 is often usable as it is.
+
+If the reference photo's header is exactly as big as the damaged picture's was (common for photos from the same
+camera with the same settings), JPEG Repair Shop notices, and the colours come out exactly right.
 
 ### 3. Adjust the colours by hand
 
-Expect the colours to be a bit off. The values that the brightness and colour of the whole picture are measured
-from were in the encrypted part, so they are lost, and JPEG Repair Shop has to guess them, also when you use a
-reference photo. The guess is usually close, but rarely exact.
+When the start of the picture was lost, expect the colours to be a bit off: the values that the brightness and
+colour of the whole picture are measured from were at the start, so JPEG Repair Shop has to guess them, also when
+you use a reference photo. The guess is usually close, but rarely exact.
 
 If you want, you can correct them by hand: select the first MCU of the recovered part (top left, just below the grey
 area) and adjust **Y** (brightness), **Cb** (blue to yellow) and **Cr** (red to green). Each change applies from the

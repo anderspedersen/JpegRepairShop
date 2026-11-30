@@ -124,28 +124,25 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _statusMessage = "";
 
-    /// <summary>Shown when the header is broken but the file may still hold image data: offers to borrow a header.</summary>
+    /// <summary>Shown when a damaged picture couldn't be recovered: explains why and offers a reference photo.</summary>
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasErrorDetail))]
     private string? _errorDetail;
 
-    [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(BorrowHeaderCommand))]
-    private bool _canBorrowHeader;
-
-    // True after a header was borrowed and not yet saved (the document itself is unedited, but the file isn't).
+    // True after a header was rebuilt and not yet saved (the document itself is unedited, but the file isn't).
     private bool _unsavedHeaderFix;
 
-    /// <summary>The open file was encrypted by ransomware: offers to recover it with a reference photo's tables.</summary>
+    /// <summary>The open file's header was rebuilt (or ransomware encrypted it): offers to recover it with a reference photo's tables.</summary>
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(UseReferencePhotoCommand))]
     private bool _canUseReferencePhoto;
 
-    // The encrypted file's bytes, kept so it can be recovered again with a reference photo.
-    private (byte[] Bytes, StopDjvuInfo Info)? _ransomed;
+    // The damaged file's bytes and what survived of its header, kept so it can be recovered again with a reference photo.
+    // HeaderError: why the header couldn't be read (null for ransomware).
+    private (byte[] Bytes, RecoveryPlan Plan, string? HeaderError)? _recovering;
 
     // The open recovery window; closed when another file is loaded, so its results can't replace that file.
-    private RansomRecoveryWindow? _ransomWindow;
+    private RecoveryWindow? _recoveryWindow;
 
     public ObservableCollection<IssueItem> Issues { get; } = [];
 
@@ -977,36 +974,49 @@ public sealed partial class MainViewModel : ObservableObject
         SelectedMcu = -1;
         HoverMcu = -1;
         StatusMessage = "";
-        CanBorrowHeader = false;
         ErrorDetail = null;
         _unsavedHeaderFix = false;
         CanUseReferencePhoto = false;
-        _ransomed = null;
-        var oldRansomWindow = _ransomWindow;
-        _ransomWindow = null;
-        oldRansomWindow?.Close();
+        _recovering = null;
+        var oldRecoveryWindow = _recoveryWindow;
+        _recoveryWindow = null;
+        oldRecoveryWindow?.Close();
         try
         {
             var bytes = await Task.Run(() => File.ReadAllBytes(path));
 
             // Checked before decoding: the decoder can't use the encrypted header, and a picture appended
-            // after the original one (a preview) could otherwise be shown as if it were the photo.
-            if (RansomwareDetector.DetectStopDjvu(bytes) is { } stop)
+            // after the original one (a preview) could otherwise be shown as if it were the photo. Decoding
+            // starts right after the encrypted part.
+            if (RansomwareDetector.DetectStopDjvu(bytes) != null)
             {
-                await RecoverRansomedAsync(path, bytes, stop, null);
+                await RecoverAsync(path, bytes, HeaderRecovery.Analyze(bytes)!, null, null);
                 return;
             }
 
             // Decode and do the first full render on a worker thread so the window stays responsive.
-            var (doc, decodeMs, renderMs) = await Task.Run(() =>
+            JpegDocument doc;
+            long decodeMs, renderMs;
+            try
             {
-                var watch = Stopwatch.StartNew();
-                var loaded = JpegDocument.Decode(bytes);
-                long decoded = watch.ElapsedMilliseconds;
-                loaded.EnsureRendered();
-                loaded.FindBadMcus(); // cached; the UI thread then gets it for free
-                return (loaded, decoded, watch.ElapsedMilliseconds - decoded);
-            });
+                (doc, decodeMs, renderMs) = await Task.Run(() =>
+                {
+                    var watch = Stopwatch.StartNew();
+                    var loaded = JpegDocument.Decode(bytes);
+                    long decoded = watch.ElapsedMilliseconds;
+                    loaded.EnsureRendered();
+                    loaded.FindBadMcus(); // cached; the UI thread then gets it for free
+                    return (loaded, decoded, watch.ElapsedMilliseconds - decoded);
+                });
+            }
+            catch (JpegFormatException ex) when (ex is not JpegNotSupportedException)
+            {
+                // The header is damaged: rebuild it from whatever survived, if there is image data to decode.
+                if (await Task.Run(() => HeaderRecovery.Analyze(bytes)) is not { } plan)
+                    throw;
+                await RecoverAsync(path, bytes, plan, ex.Message, null);
+                return;
+            }
 
             ShowDocument(path, doc, []);
             StatusMessage = $"Decoded in {decodeMs} ms, rendered in {renderMs} ms.";
@@ -1017,14 +1027,6 @@ public sealed partial class MainViewModel : ObservableObject
             Document = null;
             Issues.Clear();
             ErrorMessage = $"Cannot open {Path.GetFileName(path)}\n\n{ex.Message}";
-
-            // A broken header (not an unsupported format) in a file that may still hold image data:
-            // offer to borrow the header from another picture.
-            if (ex is JpegFormatException and not JpegNotSupportedException && await Task.Run(() => MightHoldImageData(path)))
-            {
-                CanBorrowHeader = true;
-                ErrorDetail = BorrowHeaderExplanation;
-            }
         }
         finally
         {
@@ -1036,7 +1038,6 @@ public sealed partial class MainViewModel : ObservableObject
     {
         ErrorMessage = null;
         ErrorDetail = null;
-        CanBorrowHeader = false;
         FilePath = path;
         Document = doc;
 
@@ -1050,19 +1051,7 @@ public sealed partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(Title));
     }
 
-    private static bool MightHoldImageData(string path)
-    {
-        try
-        {
-            return HeaderTransplant.MightContainImageData(File.ReadAllBytes(path));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    // ---- Ransomware ----------------------------------------------------------------------------------------------
+    // ---- Recovering a damaged or encrypted header -----------------------------------------------------------------
 
     private const string RansomExplanation =
         "This file was encrypted by the STOP/Djvu ransomware. Only its first 150 KiB are encrypted: that is where the " +
@@ -1071,18 +1060,42 @@ public sealed partial class MainViewModel : ObservableObject
         "Choose a reference photo from the same camera or phone, taken with the same settings: its tables and picture " +
         "size are then used.";
 
-    /// <summary>
-    /// Recovers the readable part of a ransomware-encrypted file in a progress window: first with the standard
-    /// tables (or the tables of <paramref name="referencePath"/>), then again with each reference photo the user
-    /// selects there, until the window is closed. The latest successful result is shown.
-    /// </summary>
-    private async Task RecoverRansomedAsync(string path, byte[] bytes, StopDjvuInfo info, string? referencePath)
+    private const string DamagedHeaderExplanation =
+        "The header — the part before the image data that describes the picture size, colour layout and compression " +
+        "tables — is damaged. What survived of it was used, and the missing parts were filled in with the standard tables " +
+        "and a search for the picture layout, but that didn't work for this file.\n\n" +
+        "Choose a reference photo from the same camera or phone, taken with the same settings: its tables and picture " +
+        "size are then used.";
+
+    private static (string Title, string Heading, string Text) RecoveryIntro(RecoveryPlan plan) => plan.Kind switch
     {
-        _ransomed = (bytes, info);
+        RecoveryKind.StopDjvu => ("Encrypted by ransomware", "This file was encrypted by the STOP/Djvu ransomware.",
+            "Only its first 150 KiB are encrypted: the header and the top of the picture. The rest of the image data is " +
+            "intact and can be decoded once the right decoding tables are found."),
+        RecoveryKind.ScanHeaderFound => ("Damaged header", "The header of this picture is damaged.",
+            $"The image data is intact. What survived of the header ({plan.SurvivedText}) is used; the missing parts are " +
+            "replaced by the standard tables and found by trying every layout on the image data."),
+        _ => ("Damaged header", "The header of this picture is missing.",
+            $"No start of the image data was found, so it is searched for from its end. What survived of the header " +
+            $"({plan.SurvivedText}) is used; the missing parts are replaced by the standard tables and found by trying " +
+            "every layout at every position."),
+    };
+
+    /// <summary>
+    /// Recovers a file whose header is damaged or encrypted, in a progress window: first with what survived of the
+    /// header and the standard tables (or the tables of <paramref name="referencePath"/>), then again with each
+    /// reference photo the user selects there, until the window is closed. The latest successful result is shown.
+    /// </summary>
+    /// <param name="headerError">Why the header couldn't be read; null for ransomware.</param>
+    private async Task RecoverAsync(string path, byte[] bytes, RecoveryPlan plan, string? headerError, string? referencePath)
+    {
+        _recovering = (bytes, plan, headerError);
         CanUseReferencePhoto = true;
 
-        var window = new RansomRecoveryWindow { Owner = Application.Current.MainWindow };
-        _ransomWindow = window;
+        var (title, heading, text) = RecoveryIntro(plan);
+        var window = new RecoveryWindow { Owner = Application.Current.MainWindow };
+        window.SetIntro(title, heading, text);
+        _recoveryWindow = window;
         bool closed = false;
         window.Closed += (_, _) => closed = true;
         window.Show();
@@ -1096,7 +1109,7 @@ public sealed partial class MainViewModel : ObservableObject
                 BusyText = "Decoding the readable part of the picture…";
                 try
                 {
-                    await RunRecoveryAsync(window, path, bytes, info, reference);
+                    await RunRecoveryAsync(window, path, bytes, plan, headerError, reference);
                 }
                 finally
                 {
@@ -1118,24 +1131,30 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (OperationCanceledException)
         {
-            if (Document == null && _ransomWindow == window)
-                ShowRansomError(path, "Decoding was cancelled.");
+            if (Document == null && _recoveryWindow == window)
+                ShowRecoveryError(path, plan, headerError, "Decoding was cancelled.");
         }
         finally
         {
-            if (_ransomWindow == window)
-                _ransomWindow = null;
+            if (_recoveryWindow == window)
+                _recoveryWindow = null;
             if (!closed)
                 window.Close();
         }
     }
 
-    private async Task RunRecoveryAsync(RansomRecoveryWindow window, string path, byte[] bytes, StopDjvuInfo info, string? referencePath)
+    private async Task RunRecoveryAsync(RecoveryWindow window, string path, byte[] bytes, RecoveryPlan plan, string? headerError,
+                                        string? referencePath)
     {
         string? referenceName = referencePath == null ? null : Path.GetFileName(referencePath);
-        window.BeginRun(referenceName == null
-            ? "Trying the standard decoding tables at every position after the encrypted part…"
-            : $"Decoding with the tables of {referenceName}…");
+        window.BeginRun(referenceName != null
+            ? $"Decoding with the tables of {referenceName}…"
+            : plan.Kind switch
+            {
+                RecoveryKind.StopDjvu => "Trying the standard decoding tables at every position after the encrypted part…",
+                RecoveryKind.ScanHeaderFound => "Trying the surviving and the standard decoding tables on the image data…",
+                _ => "Searching for the start of the image data with the surviving and the standard decoding tables…",
+            });
         var progress = window.Progress;
         var token = window.Token;
         try
@@ -1143,7 +1162,7 @@ public sealed partial class MainViewModel : ObservableObject
             var (doc, notes) = await Task.Run(() =>
             {
                 byte[]? reference = referencePath == null ? null : File.ReadAllBytes(referencePath);
-                var result = RansomRecovery.Recover(bytes, info, reference, referenceName, progress, token);
+                var result = HeaderRecovery.Recover(bytes, plan, reference, referenceName, progress, token);
                 var recovered = JpegDocument.Decode(result.Jpeg);
                 token.ThrowIfCancellationRequested();
                 recovered.EnsureRendered();
@@ -1151,31 +1170,37 @@ public sealed partial class MainViewModel : ObservableObject
                 return (recovered, result.Notes);
             }, token);
 
-            if (_ransomWindow != window)
+            if (_recoveryWindow != window)
                 return; // another file was opened meanwhile
-            ShowDocument(path, doc, notes);
+            IEnumerable<string> shown = headerError == null ? notes : notes.Prepend($"The header could not be read: {headerError}");
+            ShowDocument(path, doc, shown);
             CanUseReferencePhoto = true;
             _unsavedHeaderFix = true;
             OnPropertyChanged(nameof(Title));
-            StatusMessage = "Encrypted by ransomware: the readable part was decoded. Save to keep it.";
+            bool ransom = plan.Kind == RecoveryKind.StopDjvu;
+            StatusMessage = ransom
+                ? "Encrypted by ransomware: the readable part was decoded. Save to keep it."
+                : "The header was rebuilt and the picture decoded. Save to keep it.";
+            string lost = plan.StartsAtScan ? "" : ransom
+                ? "The top part of the picture was in the encrypted area and is lost (shown grey). "
+                : "Anything of the picture before the readable data is lost. ";
             window.ShowOutcome("The picture was decoded successfully.", referenceName == null
-                ? "The top part of the picture was in the encrypted area and is lost (shown grey). The decoding tables, " +
-                  "the picture height and the colours had to be guessed, so the colours might not be perfect.\n\n" +
+                ? lost + "Missing tables, the picture layout" + (plan.StartsAtScan ? "" : " and the colours") +
+                  " had to be guessed where they didn't survive, so the colours might not be perfect.\n\n" +
                   "To correct them, select a reference photo: another photo from the same camera or phone, taken with the " +
                   "same settings. The details are listed under Problems."
-                : $"Decoded with the tables and picture size of {referenceName}. The top part of the picture was in the " +
-                  "encrypted area and is lost (shown grey). If the colours still look wrong, try another photo from the " +
-                  "same camera or phone.");
+                : $"Decoded with the tables of {referenceName}. " + lost +
+                  "If the colours still look wrong, try another photo from the same camera or phone.");
         }
         catch (Exception ex) when (ex is JpegFormatException or JpegEncodeException or IOException or UnauthorizedAccessException)
         {
-            if (_ransomWindow != window)
+            if (_recoveryWindow != window)
                 return;
             if (Document == null)
-                ShowRansomError(path, ex.Message);
+                ShowRecoveryError(path, plan, headerError, ex.Message);
             window.ShowOutcome(
                 referenceName == null
-                    ? "The picture could not be decoded with the standard tables."
+                    ? "The picture could not be decoded with the surviving and the standard tables."
                     : $"The picture could not be decoded with the tables of {referenceName}.",
                 ex.Message + "\n\nSelect a reference photo from the same camera or phone (or from the app the picture " +
                 "was saved with) to try its tables.");
@@ -1193,193 +1218,34 @@ public sealed partial class MainViewModel : ObservableObject
         return dialog.ShowDialog(owner) == true ? dialog.FileName : null;
     }
 
-    private void ShowRansomError(string path, string message)
+    private void ShowRecoveryError(string path, RecoveryPlan plan, string? headerError, string message)
     {
         FilePath = path;
         Document = null;
         Issues.Clear();
-        ErrorMessage = $"Cannot open {Path.GetFileName(path)}\n\nIt was encrypted by ransomware (STOP/Djvu).";
-        ErrorDetail = RansomExplanation + "\n\n" + message;
+        if (plan.Kind == RecoveryKind.StopDjvu)
+        {
+            ErrorMessage = $"Cannot open {Path.GetFileName(path)}\n\nIt was encrypted by ransomware (STOP/Djvu).";
+            ErrorDetail = RansomExplanation + "\n\n" + message;
+            return;
+        }
+
+        // A damaged header: a reference photo's tables may still work.
+        ErrorMessage = $"Cannot open {Path.GetFileName(path)}\n\n{headerError}";
+        ErrorDetail = DamagedHeaderExplanation + "\n\n" + message;
     }
 
     /// <summary>After a failed or cancelled recovery: tries again, starting with a reference photo.</summary>
     [RelayCommand(CanExecute = nameof(CanUseReferencePhoto))]
     private async Task UseReferencePhoto()
     {
-        if (_ransomed is not { } ransomed || FilePath is not { } path)
+        if (_recovering is not { } recovering || FilePath is not { } path)
             return;
         if (Document?.IsModified == true && !ConfirmDiscardChanges())
             return;
         if (ChooseReferencePhoto(Application.Current.MainWindow, path) is { } reference)
-            await RecoverRansomedAsync(path, ransomed.Bytes, ransomed.Info, reference);
+            await RecoverAsync(path, recovering.Bytes, recovering.Plan, recovering.HeaderError, reference);
     }
-
-    // ---- Borrowing a header from other pictures ---------------------------------------------------------------
-
-    private const string BorrowHeaderExplanation =
-        "The header — the part before the image data that describes the picture size, colour layout and " +
-        "compression tables — is damaged or missing, but the file is big enough to still hold image data.\n\n" +
-        "You can borrow the header from another picture. For the best result, choose pictures:\n" +
-        "  •  from the same camera or phone,\n" +
-        "  •  with the same image size, quality and orientation (portrait/landscape) settings,\n" +
-        "  •  ideally taken around the same time.\n\n" +
-        "You can select several. They are tried in name order, and the first one whose image data starts at " +
-        "exactly the same position as in this file is used.";
-
-    private sealed record ReferenceSearch(
-        byte[] Damaged,
-        int Tried,
-        List<string> Unusable,
-        (string Path, byte[] Bytes, HeaderCandidate Candidate)? SameOffset,
-        (string Path, byte[] Bytes, HeaderCandidate Candidate)? OtherOffset,
-        (string Path, byte[] Bytes, HeaderCandidate Candidate)? FirstUsable);
-
-    [RelayCommand(CanExecute = nameof(CanBorrowHeader))]
-    private async Task BorrowHeader()
-    {
-        string damagedPath = FilePath!;
-        var dialog = new OpenFileDialog
-        {
-            Title = "Choose one or more pictures from the same camera, taken with the same settings",
-            Filter = "JPEG images|*.jpg;*.jpeg;*.jpe;*.jfif|All files|*.*",
-            Multiselect = true,
-            InitialDirectory = Path.GetDirectoryName(damagedPath),
-        };
-        if (dialog.ShowDialog() != true)
-            return;
-
-        var references = dialog.FileNames
-            .Where(p => !string.Equals(Path.GetFullPath(p), Path.GetFullPath(damagedPath), StringComparison.OrdinalIgnoreCase))
-            .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (references.Count == 0)
-            return;
-
-        IsBusy = true;
-        try
-        {
-            var search = await Task.Run(() => SearchReferences(damagedPath, references));
-            await ApplyReferenceAsync(damagedPath, search);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            MessageBox.Show(ex.Message, "Borrow header", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-        finally
-        {
-            IsBusy = false;
-        }
-    }
-
-    private static ReferenceSearch SearchReferences(string damagedPath, List<string> references)
-    {
-        var damaged = File.ReadAllBytes(damagedPath);
-        var unusable = new List<string>();
-        (string, byte[], HeaderCandidate)? other = null, firstUsable = null;
-        int tried = 0;
-
-        foreach (var path in references)
-        {
-            tried++;
-            byte[] bytes;
-            try
-            {
-                bytes = File.ReadAllBytes(path);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                unusable.Add($"{Path.GetFileName(path)}: {ex.Message}");
-                continue;
-            }
-
-            var candidate = HeaderTransplant.Evaluate(damaged, bytes);
-            switch (candidate.Match)
-            {
-                case HeaderMatch.SameOffset:
-                    return new ReferenceSearch(damaged, tried, unusable, (path, bytes, candidate), other, firstUsable ?? (path, bytes, candidate));
-                case HeaderMatch.OtherOffset:
-                    other ??= (path, bytes, candidate);
-                    firstUsable ??= (path, bytes, candidate);
-                    break;
-                case HeaderMatch.None:
-                    firstUsable ??= (path, bytes, candidate);
-                    break;
-                default:
-                    unusable.Add($"{Path.GetFileName(path)}: {candidate.Message}");
-                    break;
-            }
-        }
-
-        return new ReferenceSearch(damaged, tried, unusable, null, other, firstUsable);
-    }
-
-    private async Task ApplyReferenceAsync(string damagedPath, ReferenceSearch search)
-    {
-        string name = Path.GetFileName(damagedPath);
-        byte[]? combined = null;
-        string? note = null;
-
-        if (search.SameOffset is { } same)
-        {
-            combined = HeaderTransplant.Combine(same.Bytes, search.Damaged, same.Candidate);
-            note = $"Header borrowed from {Path.GetFileName(same.Path)}: its image data starts at the same position " +
-                   $"(offset 0x{same.Candidate.DamagedScanOffset:X}). Save to keep the repaired file.";
-        }
-        else if (search.OtherOffset is { } other && Ask(
-                     $"None of the {search.Tried} picture(s) has its image data starting at the same position as in {name}.\n\n" +
-                     $"{Path.GetFileName(other.Path)} has the same start-of-scan header, but at another position " +
-                     $"(0x{other.Candidate.DamagedScanOffset:X} in {name}, 0x{other.Candidate.ReferenceScanOffset:X} in the reference). " +
-                     "That happens when the pictures' EXIF data differ in size. But almost all JPEGs share this header, " +
-                     "so this is only a weak match.\n\nTry it anyway?"))
-        {
-            combined = HeaderTransplant.Combine(other.Bytes, search.Damaged, other.Candidate);
-            note = $"Header borrowed from {Path.GetFileName(other.Path)}, joined at the matching start-of-scan header " +
-                   $"(offset 0x{other.Candidate.DamagedScanOffset:X}; weak match). Save to keep the repaired file.";
-        }
-        else if (search.FirstUsable is { } first && first.Candidate.ReferenceScanOffset < search.Damaged.Length && Ask(
-                     (search.OtherOffset == null
-                         ? $"None of the {search.Tried} picture(s) matches: {name} has no start-of-scan header where they expect one.\n\n"
-                         : "") +
-                     $"Try anyway, assuming the image data starts at the same position as in {Path.GetFileName(first.Path)} " +
-                     $"(offset 0x{first.Candidate.ReferenceScanOffset:X})? This only works if the damaged header had exactly the same size."))
-        {
-            combined = HeaderTransplant.CombineAtSameOffset(first.Bytes, search.Damaged, first.Candidate);
-            note = $"Header borrowed from {Path.GetFileName(first.Path)} without a start-of-scan check " +
-                   $"(joined at offset 0x{first.Candidate.ReferenceScanOffset:X}). Save to keep the repaired file.";
-        }
-        else if (search.FirstUsable == null)
-        {
-            MessageBox.Show(
-                "None of the selected files can be used as a reference:\n\n" + string.Join("\n", search.Unusable),
-                "Borrow header", MessageBoxButton.OK, MessageBoxImage.Information);
-        }
-
-        if (combined == null || note == null)
-            return;
-
-        var repaired = combined;
-        try
-        {
-            var doc = await Task.Run(() =>
-            {
-                var decoded = JpegDocument.Decode(repaired);
-                decoded.EnsureRendered();
-                return decoded;
-            });
-            ShowDocument(damagedPath, doc, [note]);
-            _unsavedHeaderFix = true;
-            OnPropertyChanged(nameof(Title));
-            StatusMessage = note;
-        }
-        catch (JpegFormatException ex)
-        {
-            MessageBox.Show($"Even with the borrowed header the file can't be decoded:\n\n{ex.Message}",
-                "Borrow header", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
-    }
-
-    private static bool Ask(string question) =>
-        MessageBox.Show(question, "Borrow header", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
 
     // ---- Text helpers ---------------------------------------------------------------------------------------
 

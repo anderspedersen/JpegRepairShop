@@ -251,9 +251,6 @@
                         Margin="0,20,0,0" Padding="18,14" CornerRadius="6" Background="#2C2C31" BorderBrush="#45454D" BorderThickness="1">
                     <StackPanel>
                         <TextBlock Text="{Binding ErrorDetail}" Foreground="#E6E6E6" FontSize="13" LineHeight="19" TextWrapping="Wrap" />
-                        <Button Content="Borrow header from other picture(s)…" Command="{Binding BorrowHeaderCommand}"
-                                Visibility="{Binding CanBorrowHeader, Converter={StaticResource BoolToVisibility}}"
-                                HorizontalAlignment="Left" Margin="0,14,0,0" Padding="14,6" FontSize="13" />
                         <Button Content="Select reference photo…" Command="{Binding UseReferencePhotoCommand}"
                                 Visibility="{Binding CanUseReferencePhoto, Converter={StaticResource BoolToVisibility}}"
                                 HorizontalAlignment="Left" Margin="0,14,0,0" Padding="14,6" FontSize="13" />
