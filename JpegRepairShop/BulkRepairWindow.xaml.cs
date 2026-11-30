@@ -45,6 +45,8 @@ public partial class BulkRepairWindow : Window
 
     private readonly ObservableCollection<BulkRepairItem> _items = [];
     private readonly StringBuilder _fullLog = new();
+    private readonly Queue<string> _pendingLogBox = new();   // lines for the log box not shown yet; lock _fullLog
+    private bool _logFlushQueued;                            // lock _fullLog
     private bool _outputEdited;   // the user typed or chose an output folder: don't follow the input folder any more
     private bool _settingOutput;
     private bool _running;
@@ -283,7 +285,11 @@ public partial class BulkRepairWindow : Window
         foreach (var file in files)
             _items.Add(new BulkRepairItem(file));
         LogBox.Clear();
-        _fullLog.Clear();
+        lock (_fullLog)
+        {
+            _fullLog.Clear();
+            _pendingLogBox.Clear();
+        }
         OverallBar.Maximum = files.Count;
         OverallBar.Value = 0;
         SetTaskbarProgress(TaskbarItemProgressState.Normal, 0);
@@ -315,6 +321,7 @@ public partial class BulkRepairWindow : Window
             _fileDone = 0;
 
             string target = Path.Combine(options.Output, TargetName(item.Path, options.SameFolder, usedNames));
+            FlushLogBox();   // the previous picture's last lines (written by its worker) come before this name
             item.LogStart = LogBox.Text.Length;
             Log($"{item.Name}");
             var fileWatch = Stopwatch.StartNew();
@@ -374,7 +381,11 @@ public partial class BulkRepairWindow : Window
         string logPath = Path.Combine(options.Output, $"{LogPrefix}{DateTime.Now:yyyy-MM-dd HH.mm.ss}.txt");
         try
         {
-            await File.WriteAllTextAsync(logPath, _fullLog.ToString());
+            FlushLogBox();
+            string fullLog;
+            lock (_fullLog)
+                fullLog = _fullLog.ToString();
+            await File.WriteAllTextAsync(logPath, fullLog);
             AppendToLogBox($"Log saved as {Path.GetFileName(logPath)}");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -655,14 +666,58 @@ public partial class BulkRepairWindow : Window
     }
 
     /// <summary>Adds a line to the log shown in the window and to the saved log.</summary>
-    private void Log(string line) => OnUiThread(() =>
+    /// <remarks>
+    /// Callable from any thread. The line goes into the saved log at once, so the lines keep the order they were
+    /// written in (a worker's last lines before the UI thread's next ones); the log box gets it from
+    /// <see cref="FlushLogBox"/> on the UI thread. Queuing each line on the dispatcher instead let a worker's last
+    /// lines ("Saved as …", "copied unchanged …") land after the next picture's name.
+    /// </remarks>
+    private void Log(string line)
     {
-        _fullLog.AppendLine(line);
-        AppendToLogBox(line);
-    });
+        bool queueFlush;
+        lock (_fullLog)
+        {
+            _fullLog.AppendLine(line);
+            _pendingLogBox.Enqueue(line);
+            queueFlush = !_logFlushQueued;
+            _logFlushQueued = true;
+        }
 
-    /// <summary>Adds a line to the saved log only.</summary>
-    private void Detail(string line) => OnUiThread(() => _fullLog.AppendLine(line));
+        if (Dispatcher.CheckAccess())
+            FlushLogBox();
+        else if (queueFlush)
+            Dispatcher.InvokeAsync(FlushLogBox);
+    }
+
+    /// <summary>Adds a line to the saved log only (from any thread, in order with <see cref="Log"/>).</summary>
+    private void Detail(string line)
+    {
+        lock (_fullLog)
+            _fullLog.AppendLine(line);
+    }
+
+    /// <summary>Shows the log lines written so far in the log box, in order. UI thread only.</summary>
+    private void FlushLogBox()
+    {
+        while (true)
+        {
+            string[] lines;
+            lock (_fullLog)
+            {
+                if (_pendingLogBox.Count == 0)
+                {
+                    _logFlushQueued = false;
+                    return;
+                }
+
+                lines = _pendingLogBox.ToArray();
+                _pendingLogBox.Clear();
+            }
+
+            foreach (var line in lines)
+                AppendToLogBox(line);
+        }
+    }
 
     /// <summary>Runs <paramref name="action"/> at once on the UI thread, else queues it there (keeping the order).</summary>
     private void OnUiThread(Action action)
