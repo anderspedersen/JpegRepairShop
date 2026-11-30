@@ -21,10 +21,11 @@ See the **[user guide](docs/USER_GUIDE.md)** for how JPEG damage works and how t
 
 - Baseline JPEGs, including camera and phone photos with 4:2:0, 4:2:2 or 4:4:4 colour sampling, and grayscale.
 - Files with **restart markers**, including files where some markers are damaged or missing.
-- Files with a **damaged header**, by borrowing the header of another picture.
-- Photos encrypted by the **STOP/Djvu ransomware**. It encrypts only the first 150 KiB of a file, so everything but
-  the top of the picture can be decoded again. The colours are estimated; a reference photo from the same camera
-  makes them more accurate.
+- Files with a **damaged or missing header**: the header is rebuilt from whatever is left, optionally with the
+  help of another photo from the same camera.
+- Photos encrypted by the **STOP/Djvu ransomware**, which only scrambles the start of each file: everything but the
+  top of the picture can be decoded again. The colours are estimated; a reference photo from the same camera makes
+  them more accurate.
 
 Progressive JPEGs are not supported.
 
@@ -52,7 +53,7 @@ searches). It is on in every build by default; for a release, turn it off with `
 
 | Folder | Contents |
 |---|---|
-| `JpegRepair.Core` | JPEG parsing, decoding, rendering, re-encoding, the edit model with undo, header borrowing, ransomware recovery. No UI dependencies. |
+| `JpegRepair.Core` | JPEG parsing, decoding, rendering, re-encoding, the edit model with undo, header recovery (damaged headers and ransomware). No UI dependencies. |
 | `JpegRepair.Core.Tests` | xUnit tests, including damaged-file scenarios. |
 | `JpegRepairShop` | The WPF application. |
 
