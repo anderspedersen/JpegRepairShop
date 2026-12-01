@@ -106,7 +106,7 @@ public sealed partial class MainViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ShowWelcome))]
     [NotifyCanExecuteChangedFor(nameof(InsertBlankCommand), nameof(RemoveMcuCommand), nameof(FixColorsCommand),
         nameof(FixSectionColorsCommand), nameof(FixAllCommand), nameof(UndoCommand), nameof(RedoCommand),
-        nameof(ToggleBadCommand), nameof(FillBadCommand), nameof(ReloadCommand))]
+        nameof(ToggleBadCommand), nameof(FillBadCommand), nameof(ReloadCommand), nameof(RepairFolderCommand))]
     private bool _isBusy;
 
     /// <summary>Text shown while <see cref="IsBusy"/>.</summary>
@@ -432,19 +432,10 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Speed of "Fix all": Fast at first, then the last one the user restarted with (for this session).</summary>
     private FixAllSpeed _fixAllSpeed = FixAllSpeed.Fast;
 
-    /// <summary>Most fixes "Fix all" applies before giving up (a safety net; real pictures need far fewer).</summary>
-    private const int MaxAutomaticFixes = 1000;
-
     /// <summary>
-    /// "Fix all": plans the inserts and removals for the whole picture at once (JpegDocument.PlanDpFix), applies
-    /// them top to bottom, each with a colour estimate against the row above (JpegDocument.AlignAndFixColors), runs the
-    /// search for colour shifts without misalignment until nothing more is found, and ends with a pass over colour
-    /// stretches (JpegDocument.FindNextColourStretch). If the plan used an embedded preview, the colours come from the
-    /// preview instead (JpegDocument.ApplyThumbnailColours, one undo step); the two colour searches then only run if a
-    /// run was left alone because of a colour step inside it.
-    /// Shows progress in a window that can pause or stop it. Every fix is its own undo step; stopping keeps the fixes
-    /// applied so far. The window starts with the speed chosen last (Fast at first); choosing another speed there undoes
-    /// the run so far and starts it again with that speed.
+    /// "Fix all" (see <see cref="FixAllRunner"/>) in a window that shows progress and can pause or stop it. Every fix
+    /// is its own undo step; stopping keeps the fixes applied so far. The window starts with the speed chosen last
+    /// (Fast at first); choosing another speed there undoes the run so far and starts it again with that speed.
     /// </summary>
     [RelayCommand(CanExecute = nameof(CanFixAll))]
     private async Task FixAll()
@@ -454,164 +445,19 @@ public sealed partial class MainViewModel : ObservableObject
         var closed = new TaskCompletionSource();
         window.Closed += (_, _) => closed.TrySetResult();
         var watch = Stopwatch.StartNew();
-        int fixes = 0, colourFixes = 0, stretches = 0;
-        string reason = "nothing more found";
+        FixAllRunner? runner = null;
         PerfLog.Begin($"Fix all: {Path.GetFileName(FilePath ?? "")}, {doc.Frame.Width}×{doc.Frame.Height}, " +
                       $"{doc.Frame.McusPerRow}×{doc.Frame.McuRows} MCUs");
 
-        bool Stopping()
-        {
-            if (window.Token.IsCancellationRequested)
-                reason = "stopped";
-            else if (fixes >= MaxAutomaticFixes)
-                reason = $"stopped after {MaxAutomaticFixes} fixes";
-            else
-                return false;
-            return true;
-        }
-
         window.Loaded += async (_, _) =>
         {
+            FixAllRunner current;
             while (true)
             {
-                var speed = window.Speed;
                 int undoStart = doc.UndoCount;
-                PerfLog.Line($"Speed: {speed}");
-                doc.Gate = window.Gate;
-                try
-                {
-                    window.ShowPlanning(0, doc.Frame.McuRows);
-                    var planStart = Stopwatch.GetTimestamp();
-                    var plan = await Task.Run(() => doc.PlanDpFix((done, rows) =>
-                        window.Dispatcher.InvokeAsync(() => window.ShowPlanning(done, rows)), speed: speed));
-                    PerfLog.Add("DP: plan", Stopwatch.GetElapsedTime(planStart));
-                    PerfLog.Line($"DP plan: {plan.Edits.Count} edits ({plan.Inserted} blanks, {plan.Removed} MCUs removed), " +
-                                 $"{plan.ColourStarts.Count} colour starts, {Stopwatch.GetElapsedTime(planStart).TotalSeconds:0.0} s");
-                    PerfLog.Line(plan.Thumbnail is { } usedPreview
-                        ? $"DP: embedded preview {usedPreview.Width}×{usedPreview.Height} at 0x{usedPreview.SourceOffset:X}, " +
-                          $"correlation {usedPreview.Correlation:0.000}"
-                        : "DP: no embedded preview used");
-
-                    // The edits, top to bottom, each with its colour fix.
-                    bool stopped = false;
-                    for (int i = 0; i < plan.Steps.Count; i++)
-                    {
-                        await window.WaitWhilePausedAsync();
-                        stopped = Stopping();
-                        if (stopped)
-                            break;
-
-                        var step = plan.Steps[i];
-                        window.ShowApplying(i + 1, plan.Steps.Count);
-                        int[] colourFix;
-                        using (PerfLog.Time("DP: apply edit and fix colours (incl. render)"))
-                            colourFix = doc.ApplyDpStep(step);
-                        if (step.IsEdit || colourFix.Any(d => d != 0))
-                        {
-                            SelectedMcu = step.Index;
-                            fixes++;
-                            if (!step.IsEdit)
-                                colourFixes++;
-                            window.AddFix(fixes, DescribeDpStep(doc, step, colourFix));
-                        }
-
-                        // Let the picture and the window update between steps.
-                        await Task.Yield();
-                    }
-
-                    // With an embedded preview, the colours come from it; the colour searches below only run for what it
-                    // leaves alone.
-                    bool colourSearches = plan.Thumbnail == null;
-                    if (!stopped && plan.Thumbnail is { } preview)
-                    {
-                        window.ShowSearchingColours();
-                        (int Changed, int Unsure) runs;
-                        using (PerfLog.Time("DP: colours from the embedded preview (incl. render)"))
-                            runs = doc.ApplyThumbnailColours(preview);
-                        PerfLog.Line($"DP: preview colours: {runs.Changed} runs changed, {runs.Unsure} left (colour step inside)");
-                        if (runs.Changed > 0)
-                        {
-                            fixes++;
-                            colourFixes++;
-                            window.AddFix(fixes, $"Colours of {runs.Changed} runs from the embedded preview ({preview.Width}×{preview.Height})");
-                        }
-
-                        colourSearches = runs.Unsure > 0;
-                    }
-
-                    var applied = new HashSet<string>();
-                    while (!stopped && colourSearches)
-                    {
-                        await window.WaitWhilePausedAsync();
-                        stopped = Stopping();
-                        if (stopped)
-                            break;
-
-                        window.ShowSearchingColours();
-                        var searchStart = Stopwatch.GetTimestamp();
-                        var result = await Task.Run(doc.FindColourShift);
-                        PerfLog.Add("DP: colour search", Stopwatch.GetElapsedTime(searchStart));
-                        if (result == null)
-                            break;
-                        stopped = Stopping();
-                        if (stopped)
-                            break;
-
-                        string key = $"{result.Index}:{string.Join(",", result.ColourFix ?? Array.Empty<int>())}";
-                        if (!applied.Add(key))
-                        {
-                            reason = "the same fix came up again";
-                            break;
-                        }
-
-                        int[] colourFix;
-                        using (PerfLog.Time("DP: apply colour fix (incl. render)"))
-                            colourFix = doc.AlignAndFixColors(result.Index, 0);
-                        SelectedMcu = result.Index;
-                        fixes++;
-                        colourFixes++;
-                        window.AddFix(fixes, DescribeFix(doc, result, colourFix));
-                    }
-
-                    // Last: colour stretches (JpegDocument.FindNextColourStretch, no bad-MCU detection), in one pass from the
-                    // top, each applied at once.
-                    int from = 0;
-                    while (!stopped && colourSearches)
-                    {
-                        await window.WaitWhilePausedAsync();
-                        stopped = Stopping();
-                        if (stopped)
-                            break;
-
-                        window.ShowSearchingColourStretches();
-                        int start = from;
-                        ColourStretchFix? stretch;
-                        using (PerfLog.Time("DP: colour stretches, find next"))
-                            stretch = await Task.Run(() => doc.FindNextColourStretch(start, window.Token));
-                        if (stretch == null)
-                            break;
-
-                        from = stretch.Last + 1;
-                        using (PerfLog.Time("DP: colour stretches, apply (incl. render)"))
-                            doc.ApplyColourStretch(stretch);
-                        SelectedMcu = stretch.First;
-                        fixes++;
-                        stretches++;
-                        window.AddFix(fixes, $"{doc.DescribeColourStretch(stretch)}; seams {stretch.CostBefore:0.0} → {stretch.CostAfter:0.0} levels");
-                    }
-                }
-                catch (Exception ex) when (WorkGate.IsCancellation(ex))
-                {
-                    reason = "stopped";
-                }
-                catch (Exception ex)
-                {
-                    reason = "failed: " + ex.Message;
-                }
-                finally
-                {
-                    doc.Gate = null;
-                }
+                current = new FixAllRunner(doc, window.Speed, new FixAllWindowProgress(window, mcu => SelectedMcu = mcu));
+                runner = current;
+                await current.RunAsync();
 
                 if (!await window.RestartRequestedAsync())
                     break;
@@ -621,12 +467,11 @@ public sealed partial class MainViewModel : ObservableObject
                 while (doc.UndoCount > undoStart)
                     doc.Undo();
                 _fixAllSpeed = window.Speed;
-                fixes = colourFixes = stretches = 0;
-                reason = "nothing more found";
                 window.BeginRun();
             }
 
-            PerfLog.Line($"Done: {fixes} fixes ({colourFixes} colour only, {stretches} colour stretches), {reason}; paused {window.Gate.PausedTime.TotalSeconds:0.0} s");
+            PerfLog.Line($"Done: {current.Fixes} fixes ({current.ColourFixes} colour only, {current.Stretches} colour stretches), " +
+                         $"{current.Reason}; paused {window.Gate.PausedTime.TotalSeconds:0.0} s");
             window.Finish();
         };
 
@@ -643,33 +488,50 @@ public sealed partial class MainViewModel : ObservableObject
             BusyText = "Loading…";
         }
 
-        string summary = fixes switch
+        if (runner != null)
         {
-            0 => "no fixes applied",
-            1 => "1 fix applied (undo with Ctrl+Z)",
-            _ => $"{fixes} fixes applied (each is a separate undo step)",
-        };
-        if (colourFixes > 0)
-            summary += colourFixes == 1 ? ", 1 of them colours only" : $", {colourFixes} of them colours only";
-        if (stretches > 0)
-            summary += stretches == 1 ? ", 1 colour stretch" : $", {stretches} colour stretches";
-        StatusMessage = $"Fix all: {summary}; {reason}. ({watch.Elapsed.TotalSeconds:0.0} s)";
+            string summary = runner.Summary("1 fix applied (undo with Ctrl+Z)", "{0} fixes applied (each is a separate undo step)");
+            StatusMessage = $"Fix all: {summary}; {runner.Reason}. ({watch.Elapsed.TotalSeconds:0.0} s)";
+        }
 
         if (PerfLog.Enabled)
             new PerfLogWindow(PerfLog.Report()) { Owner = Application.Current.MainWindow }.Show();
     }
 
-    private static string DescribeDpStep(JpegDocument doc, DpStep step, IReadOnlyList<int> colourFix)
+    /// <summary>Shows the progress of a <see cref="FixAllRunner"/> in the Fix all window and selects each fixed MCU.</summary>
+    private sealed class FixAllWindowProgress(FixAllWindow window, Action<int> select) : IFixAllProgress
     {
-        var frame = doc.Frame;
-        string where = $"MCU {step.Index} (column {step.Index % frame.McusPerRow}, row {step.Index / frame.McusPerRow})";
-        string colours = colourFix.Any(d => d != 0)
-            ? $"colours fixed (DC {string.Join(", ", colourFix.Select(d => d.ToString("+0;-0;0")))})"
-            : "colours already matched";
-        if (!step.IsEdit)
-            return $"Colour shift at {where} (from the plan): {colours}";
-        string what = step.Shift > 0 ? $"inserted {step.Shift} blank MCU(s)" : $"removed {-step.Shift} MCU(s)";
-        return $"At {where}: {what}; {colours}";
+        public WorkGate Gate => window.Gate;
+
+        public Task WaitWhilePausedAsync() => window.WaitWhilePausedAsync();
+
+        public void ShowPlanning(int done, int rows) => window.Dispatcher.InvokeAsync(() => window.ShowPlanning(done, rows));
+
+        public void ShowApplying(int index, int count) => window.ShowApplying(index, count);
+
+        public void ShowSearchingColours() => window.ShowSearchingColours();
+
+        public void ShowSearchingColourStretches() => window.ShowSearchingColourStretches();
+
+        public void AddFix(int fixes, string description, int mcu)
+        {
+            if (mcu >= 0)
+                select(mcu);
+            window.AddFix(fixes, description);
+        }
+    }
+
+    // ---- Repairing a whole folder --------------------------------------------------------------------------
+
+    private bool CanRepairFolder() => !IsBusy;
+
+    /// <summary>Opens the window that repairs every JPEG in a folder and saves the results to another folder.</summary>
+    [RelayCommand(CanExecute = nameof(CanRepairFolder))]
+    private void RepairFolder()
+    {
+        string? folder = FilePath != null ? Path.GetDirectoryName(FilePath) : null;
+        var window = new BulkRepairWindow(folder, _fixAllSpeed) { Owner = Application.Current.MainWindow };
+        window.ShowDialog();
     }
 
     // ---- Filling -------------------------------------------------------------------------------------------
@@ -712,23 +574,6 @@ public sealed partial class MainViewModel : ObservableObject
             IsBusy = false;
             BusyText = "Loading…";
         }
-    }
-
-    private static string DescribeFix(JpegDocument doc, MisalignmentResult result, IReadOnlyList<int> colourFix)
-    {
-        var frame = doc.Frame;
-        int shift = result.Shift;
-        string where = $"MCU {result.Index} (column {result.Index % frame.McusPerRow}, row {result.Index / frame.McusPerRow})";
-        string colours = colourFix.Any(d => d != 0)
-            ? $"colours fixed (DC {string.Join(", ", colourFix.Select(d => d.ToString("+0;-0;0")))})"
-            : "colours already matched";
-        if (result.Estimate is { } estimate && shift != 0)
-        {
-            string what = shift > 0 ? $"inserted {shift} blank MCU(s)" : $"removed {-shift} MCU(s)";
-            return $"Misalignment at {where}: {what}, fit {estimate.FitWithoutShift:P0} → {estimate.Fit:P0}; {colours}";
-        }
-
-        return $"Colour shift at {where}: {colours}";
     }
 
     internal void NudgeDc(int component, int delta)

@@ -17,6 +17,9 @@ though the blocks themselves are intact. JPEG Repair Shop shows you the blocks a
 
 See the **[user guide](docs/USER_GUIDE.md)** for how JPEG damage works and how to repair a picture step by step.
 
+**Repair a whole folder** (on the start screen) runs the automatic repair on every JPEG in a folder and saves the
+results to another folder, with a log of what was done to each picture.
+
 ### Supported files
 
 - Baseline JPEGs, including camera and phone photos with 4:2:0, 4:2:2 or 4:4:4 colour sampling, and grayscale.

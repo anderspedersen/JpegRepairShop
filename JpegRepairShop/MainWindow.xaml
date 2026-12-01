@@ -238,10 +238,20 @@
                                  Section="{Binding ShownSection}" />
             <controls:McuOverlay Target="{Binding ElementName=ImageView}" />
 
-            <TextBlock Text="Open a JPEG file, or drop one here."
-                       Visibility="{Binding ShowWelcome, Converter={StaticResource BoolToVisibility}}"
-                       Foreground="#99FFFFFF" FontSize="16" IsHitTestVisible="False"
-                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <StackPanel Visibility="{Binding ShowWelcome, Converter={StaticResource BoolToVisibility}}"
+                        HorizontalAlignment="Center" VerticalAlignment="Center">
+                <TextBlock Text="Open a JPEG file, or drop one here."
+                           Foreground="#99FFFFFF" FontSize="16" IsHitTestVisible="False" HorizontalAlignment="Center" />
+                <TextBlock Text="or" Foreground="#66FFFFFF" FontSize="13" Margin="0,14,0,10"
+                           IsHitTestVisible="False" HorizontalAlignment="Center" />
+                <Button Command="{Binding RepairFolderCommand}" HorizontalAlignment="Center" Padding="16,7" FontSize="14"
+                        ToolTip="Repair every JPEG in a folder and save the repaired pictures to another folder.">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE8B7;" FontFamily="{StaticResource IconFont}" FontSize="16" VerticalAlignment="Center" />
+                        <TextBlock Text="Repair a whole folder…" Margin="8,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
 
             <StackPanel Visibility="{Binding HasError, Converter={StaticResource BoolToVisibility}}"
                         MaxWidth="620" Margin="40" HorizontalAlignment="Center" VerticalAlignment="Center">

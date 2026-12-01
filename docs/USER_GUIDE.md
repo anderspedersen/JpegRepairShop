@@ -11,6 +11,7 @@ This guide explains why a JPEG that looks ruined can often be repaired, and how 
 - [Repairing by hand](#repairing-by-hand)
 - [Bad MCUs and marks](#bad-mcus-and-marks)
 - [Damaged headers and ransomware](#damaged-headers-and-ransomware)
+- [Repairing a whole folder](#repairing-a-whole-folder)
 - [Saving](#saving)
 - [Controls](#controls)
 - [Tips](#tips)
@@ -235,6 +236,28 @@ area) and adjust **Y** (brightness), **Cb** (blue to yellow) and **Cr** (red to 
 selected MCU onwards, so the whole recovered picture follows.
 
 ![The Y, Cb and Cr controls in the panel on the right](images/ransomware-adjust.png)
+
+## Repairing a whole folder
+
+When there are many damaged pictures, **Repair a whole folder…** on the start screen (shown when no picture is open)
+repairs them all in one go. Choose the folder with the pictures and where the repaired ones should go (by default a
+**Repaired** folder inside it). The originals are never changed.
+
+Each picture gets the same treatment you would give it by hand: **Fix all** at the speed you choose (Fast, Slow or
+Very slow, as in the Fix all window), then, if ticked, **Fill bad MCUs**. Pictures with a damaged header, or encrypted
+by ransomware, are rebuilt first; choose a **reference photo** from the same camera or phone, taken with the same
+settings, to get their colours and size right. Pictures where nothing needed doing are copied unchanged.
+
+Normally only files ending in .jpg, .jpeg, .jpe or .jfif are repaired. Tick **Try every file, whatever its name ends
+with** for files a recovery tool gave odd names (.dat, .chk, no ending) or that ransomware renamed: every file in the
+folder is then tried, and the repaired ones are saved with a .jpg ending (photo.jpg.boot becomes photo.jpg). Files that
+aren't pictures simply show up as failed.
+
+The window lists every picture with its result, and the log beside it says what was done to each one. The log is also
+saved in the output folder, with every single fix listed. **Skip picture** moves on to the next picture, **Stop** ends
+the run; the picture being worked on is then not saved.
+
+The automatic repair is a good first pass. Open the results that still look wrong and finish them by hand.
 
 ## Saving
 
