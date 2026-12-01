@@ -111,6 +111,21 @@ public sealed record DpPlan(IReadOnlyList<DpStep> Steps, double Cost, ThumbnailR
 /// noise (a few levels per MCU) is larger than the seams' unit on a clean photo, and the search then trades seams for
 /// small gains on the preview, deleting and inserting MCUs in rows that are not damaged at all.
 ///
+/// Data gaps: where the scan reader skipped a long run of 0xFF fill bytes (<see cref="EntropyData.FillRuns"/>), the
+/// picture data stored there is known to be missing. At the stream MCUs next to such a gap (<see cref="DpGapBefore"/>
+/// before to <see cref="DpGapAfter"/> after the first MCU decoded from after it) blanks cost only
+/// <see cref="DpGapBlank"/> each (no opening cost, no preview term), and an MCU below such a blank costs
+/// <see cref="DpGapBelow"/> instead of the cap. That is more than a typical placed MCU, so pushing MCUs out at the bottom
+/// with extra blanks doesn't pay, and far less than a blank at the end of the picture, so the blanks for the missing data
+/// go where it was lost. The range of y − x reaches back far enough for 1½ times the gap's estimated number of MCUs (its
+/// bytes over the bytes per MCU of the rows around it; that varies within a picture) plus a row. Not done for pictures
+/// with restart markers, whose decode already accounts for lost data at each marker.
+///
+/// When the stream runs out before the last position, the path ends there: the positions left are blanks, which cost
+/// what blanks at the end cost in the search (<see cref="DpOpen"/>, then the cap each, plus the preview term). Before
+/// (until 30 Nov 2026) the path had to reach the last position within the range of y − x, so a picture whose stream was
+/// short by more than that (445c3ddc: 16 KiB of fill, ~350 MCUs, range −256) had no path at all and got no edits.
+///
 /// What is above a position depends on the path, so the DP keeps, per state, a pointer into a shared list of edit
 /// records (position, y − x after it, insert or not); the MCU at x − W is found by walking back to the record in effect
 /// there. Each record also points further back on its path, so long runs of edits are skipped quickly. The list is
@@ -145,6 +160,14 @@ public sealed partial class JpegDocument
     private const float DpThumbCap = 16f;   // levels
     private const float DpThumbBlank = 8f;  // levels
     private const int DpThumbMinRun = 8;
+    private const float DpGapBlank = 3f;    // a blank where data is known to be missing
+    private const float DpGapBelow = 1f;    // the MCU below such a blank
+    private const int DpGapBefore = 2;      // stream MCUs before the first one after a gap where its blanks may go
+    private const int DpGapAfter = 16;      // ... and after it (the decode needs a few MCUs to get back in step)
+    private const int DpGapMaxRuns = 64;    // fill runs looked at, at most
+
+    /// <summary>Value of <see cref="DpSearch.Lookup"/> (and of the final layout) for a blank inserted at a data gap.</summary>
+    private const int GapBlank = -3;
 
     private const int LayerPlaced = 0, LayerInserted = 1, LayerRemoved = 2;
     private const float NoPath = float.PositiveInfinity;
@@ -171,7 +194,19 @@ public sealed partial class JpegDocument
         Checkpoint();
         float unit = samples.MedianSeam(perRow);
 
-        var (offMin, offMax) = DpOffsetRange();
+        var gaps = FindDataGaps(streamLength);
+        int gapBack = gaps.Count == 0 ? 0 : gaps.Max(g => g.Mcus * 3 / 2 + perRow);
+        var (offMin, offMax) = DpOffsetRange(gapBack);
+        bool[]? gapAt = null;
+        if (gaps.Count > 0)
+        {
+            gapAt = new bool[streamLength + 1];
+            foreach (var (index, _) in gaps)
+            {
+                for (int y = Math.Max(0, index - DpGapBefore); y <= Math.Min(streamLength, index + DpGapAfter); y++)
+                    gapAt[y] = true;
+            }
+        }
 
         var reference = useThumbnail ? FindThumbnail() : null;
         Checkpoint();
@@ -181,8 +216,8 @@ public sealed partial class JpegDocument
         Checkpoint();
 
         int slots = speed switch { FixAllSpeed.Slow => 5, FixAllSpeed.VerySlow => 15, _ => 1 };
-        var dp = new DpSearch(samples, thumbnail, slots, speed != FixAllSpeed.Fast, perRow, positions, streamLength, offMin,
-            offMax, unit, Checkpoint, progress);
+        var dp = new DpSearch(samples, thumbnail, gapAt, slots, speed != FixAllSpeed.Fast, perRow, positions, streamLength,
+            offMin, offMax, unit, Checkpoint, progress);
         var placed = dp.Run(out _);
         Checkpoint();
         placed = dp.DropRepeatedPatterns(placed);
@@ -195,19 +230,28 @@ public sealed partial class JpegDocument
     /// <summary>
     /// The range of y − x the search covers: <see cref="DpRowsBack"/> rows back to <see cref="DpRowsAhead"/> rows ahead,
     /// but at least <see cref="DpMinBack"/> and <see cref="DpMinAhead"/> MCUs, so a narrow picture can still lose a big
-    /// burst of garbage. Very large pictures get a narrower range, in the same proportion, to stay within
-    /// <see cref="DpMaxStates"/>.
+    /// burst of garbage, and back at least <paramref name="gapBack"/> MCUs (data gaps, see the class remarks). Very large
+    /// pictures get a narrower range, in the same proportion, to stay within <see cref="DpMaxStates"/>.
     /// </summary>
-    private (int Min, int Max) DpOffsetRange()
+    private (int Min, int Max) DpOffsetRange(int gapBack = 0)
     {
         int perRow = Frame.McusPerRow;
         int positions = Frame.McuCount;
-        int offMin = -Math.Max(DpRowsBack * perRow, DpMinBack);
+        int offMin = -Math.Max(Math.Max(DpRowsBack * perRow, DpMinBack), gapBack);
         int offMax = Math.Max(DpRowsAhead * perRow, DpMinAhead);
         if ((long)(positions + 1) * (offMax - offMin + 1) > DpMaxStates)
         {
             int size = (int)(DpMaxStates / (positions + 1));
-            offMin = -size * DpRowsBack / (DpRowsBack + DpRowsAhead);
+            if (gapBack > 0)
+            {
+                int back = -offMin, ahead = offMax;
+                offMin = (int)(-(long)size * back / (back + ahead));
+            }
+            else
+            {
+                offMin = -size * DpRowsBack / (DpRowsBack + DpRowsAhead);
+            }
+
             offMax = offMin + size - 1;
         }
 
@@ -336,6 +380,53 @@ public sealed partial class JpegDocument
     /// Turns the stream index placed at every position (−1 for a blank) into edits, in order. Blanks after the last
     /// placed MCU and stream MCUs after it are left out. Positions before <paramref name="first"/> are as decoded.
     /// </summary>
+    /// <summary>
+    /// Data gaps in the stream (see the class remarks): per long run of fill bytes, the stream index of the first MCU
+    /// decoded from after it and the estimated number of MCUs lost there. Empty for pictures with restart markers.
+    /// </summary>
+    private List<(int Index, int Mcus)> FindDataGaps(int streamLength)
+    {
+        var gaps = new List<(int Index, int Mcus)>();
+        var entropy = File.Entropy;
+        if (entropy.RestartMarkers.Count > 0)
+            return gaps;
+        int perRow = Frame.McusPerRow;
+        foreach (var run in entropy.FillRuns.Take(DpGapMaxRuns))
+        {
+            long bit = (long)run.ByteIndex * 8;
+            int index = -1;
+            for (int y = 0; y < streamLength; y++)
+            {
+                var entry = _mcus[y];
+                if (!entry.IsInserted && entry.BitOffset >= bit)
+                {
+                    index = y;
+                    break;
+                }
+            }
+
+            if (index < 0)
+                continue;
+            long bits = 0;
+            int count = 0;
+            for (int y = Math.Max(0, index - perRow); y < Math.Min(streamLength, index + perRow); y++)
+            {
+                var entry = _mcus[y];
+                if (entry.IsInserted || entry.Status == McuStatus.Corrupt || entry.BitLength <= 0)
+                    continue;
+                bits += entry.BitLength;
+                count++;
+            }
+
+            if (count == 0)
+                continue;
+            double bytesPerMcu = Math.Max(1.0, bits / 8.0 / count);
+            gaps.Add((index, (int)Math.Ceiling(run.Length / bytesPerMcu)));
+        }
+
+        return gaps;
+    }
+
     private static List<DpStep> PlanEdits(int[] placed, int first, int streamLength)
     {
         var edits = new List<DpStep>();
@@ -792,6 +883,7 @@ public sealed partial class JpegDocument
 
         public int Depth;    // records before this one on the path
         public bool Insert;
+        public bool Gap;     // an insert at a data gap
     }
 
     /// <summary>
@@ -955,8 +1047,9 @@ public sealed partial class JpegDocument
         public float Blank(int x) => x < _reference.Inside.Length && _reference.Inside[x] ? DpThumbWeight * DpThumbBlank : 0;
     }
 
+    /// <param name="gapAt">Per stream index (up to the stream length): blanks inserted before that MCU fill a data gap.</param>
     private sealed class DpSearch(
-        DpSamples samples, DpThumbnail? thumbnail, int slotCount, bool backtrack, int perRow, int positions,
+        DpSamples samples, DpThumbnail? thumbnail, bool[]? gapAt, int slotCount, bool backtrack, int perRow, int positions,
         int streamLength, int offMin, int offMax, float unit, Action checkpoint, Action<int, int>? progress)
     {
         private readonly int _size = offMax - offMin + 1;
@@ -968,15 +1061,18 @@ public sealed partial class JpegDocument
         private readonly float _rowStartThreshold = DpRowStartThreshold * unit;
         private readonly float _open = DpOpen * unit;
         private readonly float _removeEach = DpRemoveEach * unit;
+        private readonly float _gapBlank = DpGapBlank * unit;
+        private readonly float _gapBelow = DpGapBelow * unit;
         private DpNode[] _nodes = new DpNode[1 << 16];
         private int _nodeCount;
 
         // Place costs of the column being worked on, per layer and state.
+        private int _finishedNode = -1;   // last edit record of the cheapest path that ran out of stream (see Run)
         private float[][] _placeCost = [];
         private float[][] _placeOffsets = [];
         private bool[][] _placeHasOffsets = [];
 
-        private int NewNode(int position, int offset, int parent, bool insert)
+        private int NewNode(int position, int offset, int parent, bool insert, bool gap = false)
         {
             if (_nodeCount == _nodes.Length)
                 Array.Resize(ref _nodes, _nodes.Length * 2);
@@ -992,11 +1088,15 @@ public sealed partial class JpegDocument
             _nodes[_nodeCount] = new DpNode
             {
                 Position = position, Offset = offset, Parent = parent, Jump = jump, Depth = depth, Insert = insert,
+                Gap = gap,
             };
             return _nodeCount++;
         }
 
-        /// <summary>Stream index of the MCU at position <paramref name="q"/> on the path ending in record <paramref name="node"/>, −1 for a blank.</summary>
+        /// <summary>
+        /// Stream index of the MCU at position <paramref name="q"/> on the path ending in record <paramref name="node"/>,
+        /// −1 for a blank, <see cref="GapBlank"/> for a blank at a data gap.
+        /// </summary>
         private int Lookup(int node, int q)
         {
             while (node >= 0 && _nodes[node].Position > q)
@@ -1008,11 +1108,14 @@ public sealed partial class JpegDocument
             if (node < 0)
                 return q;
             if (_nodes[node].Insert && _nodes[node].Position == q)
-                return -1;
+                return _nodes[node].Gap ? GapBlank : -1;
             return q + _nodes[node].Offset;
         }
 
-        /// <summary>Returns the stream index at every position (−1 for a blank); positions before <see cref="First"/> are unchanged.</summary>
+        /// <summary>
+        /// Returns the stream index at every position (−1 for a blank, <see cref="GapBlank"/> for a blank at a data gap);
+        /// positions before <see cref="First"/> are unchanged.
+        /// </summary>
         public int[] Run(out double cost)
         {
             int size = _size, slots = slotCount;
@@ -1048,6 +1151,15 @@ public sealed partial class JpegDocument
                 savedAt[i] = -1;
             }
 
+            // Paths that ran out of stream before the last position (see the class remarks): the cheapest one so far
+            // (its cost, where it ended, its last edit record). trailing[x]: the blanks from x to the end.
+            var trailing = new float[positions + 1];
+            for (int x = positions - 1; x >= 0; x--)
+                trailing[x] = trailing[x + 1] + _cap + (thumbnail?.Blank(x) ?? 0);
+            float finishedCost = NoPath;
+            int finishedAt = -1;
+            _finishedNode = -1;
+
             float jumpMin = DpBacktrackJump * samples.MedianNeighbourDifference();
             int backtracks = 0, lastBonus = -1, bonusAt = -1, bonusNext = -1;
             for (int x = First; x <= positions; x++)
@@ -1062,6 +1174,13 @@ public sealed partial class JpegDocument
                         : -1;
                     if (edge >= 0)
                     {
+                        if (finishedAt > from)
+                        {
+                            finishedCost = NoPath;
+                            finishedAt = -1;
+                            _finishedNode = -1;
+                        }
+
                         saved[slot].CopyTo(cur);
                         backtracks++;
                         lastBonus = bonusAt = from;
@@ -1099,6 +1218,27 @@ public sealed partial class JpegDocument
                 if (x == positions)
                     break;
 
+                // Paths whose stream has run out: they end here, with blanks up to the last position.
+                int kEnd = streamLength - x - offMin;
+                if (kEnd >= 0 && kEnd < size)
+                {
+                    for (int l = 0; l < 3; l++)
+                    {
+                        for (int i = kEnd * slots; i < (kEnd + 1) * slots; i++)
+                        {
+                            float c = cur.Cost[l][i];
+                            if (c >= NoPath)
+                                break;
+                            c += trailing[x] + (l == LayerInserted ? 0 : _open - _cap);
+                            if (c >= finishedCost)
+                                continue;
+                            finishedCost = c;
+                            finishedAt = x;
+                            _finishedNode = cur.Node[l][i];
+                        }
+                    }
+                }
+
                 PlaceCosts(cur, x);
                 next.Clear();
                 Steps(cur, next, x);
@@ -1127,10 +1267,18 @@ public sealed partial class JpegDocument
                 }
             }
 
-            cost = best;
             var placed = new int[positions];
             for (int i = 0; i < First; i++)
                 placed[i] = i;
+            if (finishedAt >= 0 && finishedCost < best)
+            {
+                cost = finishedCost;
+                for (int i = First; i < positions; i++)
+                    placed[i] = i < finishedAt ? Lookup(_finishedNode, i) : -1;
+                return placed;
+            }
+
+            cost = best;
             for (int i = First; i < positions; i++)
                 placed[i] = bestLayer < 0 ? (i < streamLength ? i : -1) : Lookup(bestNode, i);
             return placed;
@@ -1276,7 +1424,7 @@ public sealed partial class JpegDocument
                             var lastOffsets = col.Offsets[l].AsSpan(i * _components, _components);
                             if (above < 0)
                             {
-                                _placeCost[l][i] = _cap + thumb;
+                                _placeCost[l][i] = (above == GapBlank ? _gapBelow : _cap) + thumb;
                                 _placeHasOffsets[l][i] = col.HasOffsets[l][i];
                                 lastOffsets.CopyTo(placeOffsets);
                                 continue;
@@ -1335,9 +1483,10 @@ public sealed partial class JpegDocument
                 int off = k + offMin, y = x + off;
                 if (y < 0 || y > streamLength)
                     continue;
+                bool gap = gapAt != null && gapAt[y];
                 foreach (int source in (ReadOnlySpan<int>)[LayerPlaced, LayerInserted])
                 {
-                    float step = (source == LayerPlaced ? _open : _cap) + blank;
+                    float step = gap ? _gapBlank : (source == LayerPlaced ? _open : _cap) + blank;
                     for (int i = k * slots; i < (k + 1) * slots; i++)
                     {
                         float c = col.Cost[source][i];
@@ -1346,7 +1495,7 @@ public sealed partial class JpegDocument
                         int at = nextCol.Admit(LayerInserted, k - 1, c + step, col.Removed[source][i]);
                         if (at < 0)
                             continue;
-                        nextCol.Node[LayerInserted][at] = NewNode(x, off - 1, col.Node[source][i], true);
+                        nextCol.Node[LayerInserted][at] = NewNode(x, off - 1, col.Node[source][i], true, gap);
                         nextCol.HasOffsets[LayerInserted][at] = false;
                         nextCol.LastPlaced[LayerInserted][at] = -1;
                     }
@@ -1421,7 +1570,14 @@ public sealed partial class JpegDocument
             {
                 int s = placed[x];
                 float c = 0;
-                if (s < 0)
+                if (s == GapBlank)
+                {
+                    c = _gapBlank;
+                    blanksInRun++;
+                    hasLast = false;
+                    left = -1;
+                }
+                else if (s < 0)
                 {
                     c = blanksInRun == 0 ? _open : _cap;
                     c += thumbnail?.Blank(x) ?? 0;
@@ -1448,7 +1604,7 @@ public sealed partial class JpegDocument
                     }
                     else if (above < 0)
                     {
-                        place = _cap;
+                        place = above == GapBlank ? _gapBelow : _cap;
                     }
                     else
                     {
@@ -1569,28 +1725,32 @@ public sealed partial class JpegDocument
         }
 
         /// <summary>
-        /// Keeps only the edit records the paths in <paramref name="cols"/> can still reach, each path completely (the
-        /// final layout is read from them).
+        /// Keeps only the edit records the paths in <paramref name="cols"/> (and the cheapest path that ran out of
+        /// stream) can still reach, each path completely (the final layout is read from them).
         /// </summary>
         private void Compact(DpColumn[] cols)
         {
             var map = new int[_nodeCount];
             Array.Fill(map, -2);
+            void Keep(int node)
+            {
+                while (node >= 0 && map[node] == -2)
+                {
+                    map[node] = -1;
+                    node = _nodes[node].Parent;
+                }
+            }
+
             foreach (var col in cols)
             {
                 for (int l = 0; l < 3; l++)
                 {
                     for (int i = 0; i < col.Cost[l].Length; i++)
-                    {
-                        int node = col.Cost[l][i] < NoPath ? col.Node[l][i] : -1;
-                        while (node >= 0 && map[node] == -2)
-                        {
-                            map[node] = -1;
-                            node = _nodes[node].Parent;
-                        }
-                    }
+                        Keep(col.Cost[l][i] < NoPath ? col.Node[l][i] : -1);
                 }
             }
+
+            Keep(_finishedNode);
 
             int kept = 0;
             for (int i = 0; i < _nodeCount; i++)
@@ -1622,6 +1782,8 @@ public sealed partial class JpegDocument
                 }
             }
 
+            if (_finishedNode >= 0)
+                _finishedNode = map[_finishedNode];
             _nodes = nodes;
             _nodeCount = kept;
         }

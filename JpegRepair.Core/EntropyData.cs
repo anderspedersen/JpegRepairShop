@@ -6,6 +6,15 @@ namespace JpegRepair.Core;
 public readonly record struct RestartMarker(int ByteOffset, int Number, int SourceOffset);
 
 /// <summary>
+/// A long run of 0xFF fill bytes inside the scan (erased flash, a damaged cluster). The reader skips fill bytes, so the
+/// picture data that was stored there is simply missing from <see cref="EntropyData.Bytes"/>.
+/// </summary>
+/// <param name="ByteIndex">Offset in <see cref="EntropyData.Bytes"/> where the data is missing (the run lies just before it).</param>
+/// <param name="SourceOffset">Offset of the run's first byte in the original file.</param>
+/// <param name="Length">Number of bytes in the run.</param>
+public readonly record struct FillRun(int ByteIndex, int SourceOffset, int Length);
+
+/// <summary>
 /// The entropy-coded scan data with byte stuffing and restart markers removed, so that bit positions
 /// refer to the actual Huffman bit stream. Keeps enough information to map positions back to the file.
 /// </summary>
@@ -17,12 +26,16 @@ public sealed class EntropyData
     // (destuffed index, source offset) pairs at every discontinuity, sorted by destuffed index.
     private readonly List<(int Index, int Source)> _checkpoints;
 
-    private EntropyData(byte[] bytes, List<RestartMarker> restarts, List<int> strayMarkers, List<(int, int)> checkpoints,
-        int sourceStart, int sourceEnd, byte? endMarker)
+    /// <summary>Shortest run of fill bytes reported in <see cref="FillRuns"/>: one disk sector.</summary>
+    public const int MinFillRun = 512;
+
+    private EntropyData(byte[] bytes, List<RestartMarker> restarts, List<int> strayMarkers, List<FillRun> fillRuns,
+        List<(int, int)> checkpoints, int sourceStart, int sourceEnd, byte? endMarker)
     {
         Bytes = bytes;
         RestartMarkers = restarts;
         StrayMarkers = strayMarkers;
+        FillRuns = fillRuns;
         _checkpoints = checkpoints;
         SourceStart = sourceStart;
         SourceEnd = sourceEnd;
@@ -38,6 +51,12 @@ public sealed class EntropyData
     /// (kept as an 0xFF data byte) instead of ending the scan.
     /// </summary>
     public IReadOnlyList<int> StrayMarkers { get; }
+
+    /// <summary>
+    /// Runs of at least <see cref="MinFillRun"/> 0xFF fill bytes inside the scan. Valid scan data never has more than a
+    /// few, so such a run is damage, and the data stored there is lost.
+    /// </summary>
+    public IReadOnlyList<FillRun> FillRuns { get; }
 
     /// <summary>Offset in the file of the first entropy-coded byte.</summary>
     public int SourceStart { get; }
@@ -69,6 +88,7 @@ public sealed class EntropyData
         var bytes = new byte[Math.Max(0, file.Length - start)];
         var restarts = new List<RestartMarker>();
         var stray = new List<int>();
+        var fillRuns = new List<FillRun>();
         var checkpoints = new List<(int, int)> { (0, start) };
         int n = 0, i = start;
         byte? endMarker = null;
@@ -100,7 +120,21 @@ public sealed class EntropyData
             }
             else if (next == 0xFF)
             {
-                i++; // fill byte
+                // Fill bytes: skip to the last 0xFF of the run, which is read with the byte after it. A long run is
+                // damage (see FillRuns): it is skipped whole, so the byte after it is read as data, unless the last
+                // 0xFF and that byte make a stuffed 0xFF, a restart marker or the end of the scan.
+                int run = i;
+                while (i + 1 < file.Length && file[i + 1] == 0xFF)
+                    i++;
+                if (i - run + 1 >= MinFillRun)
+                {
+                    fillRuns.Add(new FillRun(n, run, i - run + 1));
+                    byte after = i + 1 < file.Length ? file[i + 1] : (byte)0;
+                    if (i + 1 < file.Length && after != 0x00 && !Markers.IsRst(after) &&
+                        !(i >= continuePast && IsEndOfScan(file, i)))
+                        i++;
+                }
+
                 checkpoints.Add((n, i));
             }
             else if (Markers.IsRst(next))
@@ -126,7 +160,7 @@ public sealed class EntropyData
         }
 
         Array.Resize(ref bytes, n);
-        return new EntropyData(bytes, restarts, stray, checkpoints, start, i, endMarker);
+        return new EntropyData(bytes, restarts, stray, fillRuns, checkpoints, start, i, endMarker);
     }
 
     /// <summary>

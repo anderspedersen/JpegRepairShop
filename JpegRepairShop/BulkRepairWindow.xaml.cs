@@ -554,19 +554,42 @@ public partial class BulkRepairWindow : Window
                 return Outcome.Unchanged;
             }
 
-            File.Copy(path, target, overwrite: true);
+            try
+            {
+                File.Copy(path, target, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                TryDelete(target);
+                Log($"  Could not be copied: {ex.Message}");
+                return Outcome.Failed;
+            }
+
             Log(problems == 0
                 ? $"  No damage found; copied unchanged as {Path.GetFileName(target)}."
                 : $"  Nothing could be repaired; copied unchanged as {Path.GetFileName(target)}.");
             return Outcome.Unchanged;
         }
 
+        byte[] saved;
         try
         {
-            File.WriteAllBytes(target, doc.Save());
+            saved = doc.Save();
         }
         catch (JpegEncodeException ex)
         {
+            Log($"  Could not be saved: {ex.Message}");
+            return Outcome.Failed;
+        }
+
+        try
+        {
+            File.WriteAllBytes(target, saved);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // E.g. a full disk: the file is created, then the write fails. Don't leave an empty or partial file behind.
+            TryDelete(target);
             Log($"  Could not be saved: {ex.Message}");
             return Outcome.Failed;
         }
@@ -663,6 +686,18 @@ public partial class BulkRepairWindow : Window
     {
         OverallBar.Value = pictures;
         SetTaskbarProgress(TaskbarItemProgressState.Normal, _items.Count > 0 ? pictures / _items.Count : 0);
+    }
+
+    /// <summary>Deletes a partly written output file, if it can.</summary>
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>Adds a line to the log shown in the window and to the saved log.</summary>
