@@ -42,7 +42,7 @@ public interface IFixAllProgress
 /// Every fix is its own undo step; stopping keeps the fixes applied so far. Used by the Fix all window and by the
 /// folder repair.
 /// </summary>
-public sealed class FixAllRunner(JpegDocument doc, FixAllSpeed speed, IFixAllProgress progress)
+public sealed class FixAllRunner(JpegDocument doc, FixAllSpeed speed, IFixAllProgress progress, bool usePreview = true)
 {
     /// <summary>Most fixes a run applies before giving up (a safety net; real pictures need far fewer).</summary>
     public const int MaxAutomaticFixes = 1000;
@@ -86,12 +86,14 @@ public sealed class FixAllRunner(JpegDocument doc, FixAllSpeed speed, IFixAllPro
     public async Task RunAsync()
     {
         PerfLog.Line($"Speed: {speed}");
+        if (!usePreview)
+            PerfLog.Line("Embedded previews: off (developer setting)");
         doc.Gate = progress.Gate;
         try
         {
             progress.ShowPlanning(0, doc.Frame.McuRows);
             var planStart = Stopwatch.GetTimestamp();
-            var plan = await Task.Run(() => doc.PlanDpFix(progress.ShowPlanning, speed: speed));
+            var plan = await Task.Run(() => doc.PlanDpFix(progress.ShowPlanning, useThumbnail: usePreview, speed: speed));
             PerfLog.Add("DP: plan", Stopwatch.GetElapsedTime(planStart));
             PerfLog.Line($"DP plan: {plan.Edits.Count} edits ({plan.Inserted} blanks, {plan.Removed} MCUs removed), " +
                          $"{plan.ColourStarts.Count} colour starts, {Stopwatch.GetElapsedTime(planStart).TotalSeconds:0.0} s");

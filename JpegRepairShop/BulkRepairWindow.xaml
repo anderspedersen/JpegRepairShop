@@ -42,6 +42,7 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
             <TextBlock Text="Pictures in:" Style="{StaticResource Label}" />
@@ -82,6 +83,9 @@
             <CheckBox x:Name="AllFilesCheck" Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,6,0,0"
                       Content="Try every file, whatever its name ends with"
                       ToolTip="For files recovered with odd names (.dat, .chk, no ending) or renamed by ransomware. Files that are not pictures end up as &quot;Failed&quot;. Repaired files are saved with a .jpg ending." />
+            <CheckBox x:Name="PreviewCheck" Grid.Row="7" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,6,0,0"
+                      Content="Use embedded previews (developer)" IsChecked="True" Visibility="Collapsed"
+                      ToolTip="Off: Fix all ignores the previews stored in the files, to test the search without them. Only in builds with the performance log." />
         </Grid>
 
         <!-- Progress -->

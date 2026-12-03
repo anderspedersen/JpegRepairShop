@@ -42,6 +42,7 @@ public partial class BulkRepairWindow : Window
     private static string? _lastInput, _lastOutput, _lastReference;
     private static bool _lastFill = true;
     private static bool _lastAllFiles;
+    private static bool _lastUsePreview = true;   // developer setting
 
     private readonly ObservableCollection<BulkRepairItem> _items = [];
     private readonly StringBuilder _fullLog = new();
@@ -67,6 +68,9 @@ public partial class BulkRepairWindow : Window
         Speed = speed;
         FillCheck.IsChecked = _lastFill;
         AllFilesCheck.IsChecked = _lastAllFiles;
+        // Developer setting: only in builds with the performance log.
+        PreviewCheck.Visibility = PerfLog.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        PreviewCheck.IsChecked = _lastUsePreview;
         ReferenceBox.Text = _lastReference ?? "";
         if (_lastOutput != null)
         {
@@ -218,10 +222,12 @@ public partial class BulkRepairWindow : Window
         _lastReference = referencePath.Length > 0 ? referencePath : null;
         _lastFill = FillCheck.IsChecked == true;
         _lastAllFiles = AllFilesCheck.IsChecked == true;
+        _lastUsePreview = PreviewCheck.IsChecked == true;
         _outputFolder = output;
 
         var options = new Options(output, sameFolder, Speed, FillCheck.IsChecked == true, reference,
-            referencePath.Length > 0 ? Path.GetFileName(referencePath) : null);
+            referencePath.Length > 0 ? Path.GetFileName(referencePath) : null,
+            UsePreview: !PerfLog.Enabled || PreviewCheck.IsChecked == true);
         await RunAsync(files, input, options);
     }
 
@@ -268,7 +274,7 @@ public partial class BulkRepairWindow : Window
     }
 
     private sealed record Options(string Output, bool SameFolder, FixAllSpeed Speed, bool Fill, byte[]? Reference,
-                                  string? ReferenceName);
+                                  string? ReferenceName, bool UsePreview = true);
 
     private enum Outcome { Repaired, Unchanged, Skipped, Stopped, NotSupported, Failed }
 
@@ -298,6 +304,8 @@ public partial class BulkRepairWindow : Window
         Log($"Repairing {files.Count} {(_lastAllFiles ? "file(s), whatever their ending," : "picture(s)")} in {input}");
         Log($"Saving to {options.Output}{(options.SameFolder ? " (\"_fixed\" added to the names)" : "")}");
         Log($"Repair: {speedName}; fill the holes: {(options.Fill ? "yes" : "no")}; reference photo: {options.ReferenceName ?? "none"}");
+        if (!options.UsePreview)
+            Log("Embedded previews: off (developer setting)");
         Log("");
 
         var counts = new Dictionary<Outcome, int>();
@@ -495,7 +503,7 @@ public partial class BulkRepairWindow : Window
         // Fix all.
         if (frame.McuRows > 1)
         {
-            var runner = new FixAllRunner(doc, options.Speed, new FixAllProgress(this, gate));
+            var runner = new FixAllRunner(doc, options.Speed, new FixAllProgress(this, gate), options.UsePreview);
             await runner.RunAsync();
             if (runner.Failed)
                 Log($"  Fix all {runner.Reason}; the fixes made before that are kept.");

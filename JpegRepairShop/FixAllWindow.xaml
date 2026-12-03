@@ -24,6 +24,9 @@
             <RadioButton x:Name="VerySlowRadio" GroupName="Speed" Content="Very slow" Checked="OnSpeedChecked"
                          ToolTip="Tries even more possibilities. Can take a long time on large pictures." />
         </StackPanel>
+        <CheckBox x:Name="PreviewCheck" Content="Use embedded previews (developer)" Margin="0,8,0,0"
+                  Visibility="Collapsed" Checked="OnPreviewChanged" Unchecked="OnPreviewChanged"
+                  ToolTip="Off: Fix all ignores the previews stored in the file, to test the search without them. Only in builds with the performance log." />
         <TextBlock Text="Each fix is a separate undo step (Ctrl+Z)." Foreground="Gray" Margin="0,6,0,0" />
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
             <Button x:Name="PauseButton" Content="Pause" MinWidth="80" Padding="8,3" Margin="0,0,8,0" Click="OnPauseClick"

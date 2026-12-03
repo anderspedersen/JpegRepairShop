@@ -89,10 +89,11 @@ public sealed class JpegFile
             return false;
 
         var rest = Source.AsSpan(after);
-        if (rest.Length >= 2 && rest[0] == 0xFF && rest[1] == Markers.SOI)
-            return false; // another image follows (e.g. a multi-picture JPEG): the scan really ended
-        if (rest.IndexOfAnyExcept((byte)0x00, (byte)0xFF) < 0)
+        int data = rest.IndexOfAnyExcept((byte)0x00, (byte)0xFF);
+        if (data < 0)
             return false; // only padding follows
+        if (rest[data] == Markers.SOI && data > 0 && rest[data - 1] == 0xFF)
+            return false; // another image follows, possibly after padding (e.g. a multi-picture JPEG): the scan really ended
 
         Entropy = EntropyData.Extract(Source, ScanDataOffset, continuePast: after);
         UpdateScanWarnings();
@@ -103,11 +104,23 @@ public sealed class JpegFile
     {
         const int maxListed = 20;
         _scanWarnings.Clear();
+        foreach (var run in Entropy.FillRuns.Take(maxListed))
+            _scanWarnings.Add($"Lost data at offset 0x{run.SourceOffset:X}: {DescribeLostData(run)}. The picture data stored there is gone; it was skipped.");
+        if (Entropy.FillRuns.Count > maxListed)
+            _scanWarnings.Add($"…and {Entropy.FillRuns.Count - maxListed} more stretch(es) of lost data inside the scan.");
         foreach (int offset in Entropy.StrayMarkers.Take(maxListed))
             _scanWarnings.Add($"Damaged data at offset 0x{offset:X}: 0xFF{Source[offset + 1]:X2} inside the scan was read as data, not as a marker.");
         if (Entropy.StrayMarkers.Count > maxListed)
             _scanWarnings.Add($"…and {Entropy.StrayMarkers.Count - maxListed} more damaged marker(s) inside the scan.");
     }
+
+    private string DescribeLostData(FillRun run) => run.Kind switch
+    {
+        LostDataKind.Fill => $"{run.Length:N0} bytes of 0xFF fill",
+        LostDataKind.Repeated when Source[run.SourceOffset] == 0 => $"{run.Length:N0} bytes of zeros",
+        LostDataKind.Repeated => $"{run.Length:N0} bytes of 0x{Source[run.SourceOffset]:X2}",
+        _ => $"{run.Length:N0} bytes of data from another file",
+    };
 
     public QuantizationTable? GetQuantizationTable(int id) => _quantTables[id];
 

@@ -5,14 +5,29 @@ namespace JpegRepair.Core;
 /// <param name="SourceOffset">Offset of the 0xFF byte of the marker in the original file.</param>
 public readonly record struct RestartMarker(int ByteOffset, int Number, int SourceOffset);
 
+/// <summary>What was found where picture data was lost (see <see cref="FillRun"/>).</summary>
+public enum LostDataKind
+{
+    /// <summary>0xFF fill bytes (erased flash).</summary>
+    Fill,
+
+    /// <summary>One other byte value repeated, usually 0x00 (a zeroed or wiped sector or cluster).</summary>
+    Repeated,
+
+    /// <summary>Data that can't belong to this scan: random-looking data from another file, or file system records.</summary>
+    Foreign,
+}
+
 /// <summary>
-/// A long run of 0xFF fill bytes inside the scan (erased flash, a damaged cluster). The reader skips fill bytes, so the
-/// picture data that was stored there is simply missing from <see cref="EntropyData.Bytes"/>.
+/// A stretch inside the scan where the picture data was lost: a long run of 0xFF fill bytes, one byte value repeated,
+/// or foreign data (see <see cref="JunkScanner"/>). The reader skips it, so the picture data that was stored there is
+/// simply missing from <see cref="EntropyData.Bytes"/>.
 /// </summary>
 /// <param name="ByteIndex">Offset in <see cref="EntropyData.Bytes"/> where the data is missing (the run lies just before it).</param>
 /// <param name="SourceOffset">Offset of the run's first byte in the original file.</param>
 /// <param name="Length">Number of bytes in the run.</param>
-public readonly record struct FillRun(int ByteIndex, int SourceOffset, int Length);
+/// <param name="Kind">What the run holds.</param>
+public readonly record struct FillRun(int ByteIndex, int SourceOffset, int Length, LostDataKind Kind = LostDataKind.Fill);
 
 /// <summary>
 /// The entropy-coded scan data with byte stuffing and restart markers removed, so that bit positions
@@ -26,7 +41,7 @@ public sealed class EntropyData
     // (destuffed index, source offset) pairs at every discontinuity, sorted by destuffed index.
     private readonly List<(int Index, int Source)> _checkpoints;
 
-    /// <summary>Shortest run of fill bytes reported in <see cref="FillRuns"/>: one disk sector.</summary>
+    /// <summary>Shortest run of fill bytes or of one repeated byte reported in <see cref="FillRuns"/>: one disk sector.</summary>
     public const int MinFillRun = 512;
 
     private EntropyData(byte[] bytes, List<RestartMarker> restarts, List<int> strayMarkers, List<FillRun> fillRuns,
@@ -53,8 +68,10 @@ public sealed class EntropyData
     public IReadOnlyList<int> StrayMarkers { get; }
 
     /// <summary>
-    /// Runs of at least <see cref="MinFillRun"/> 0xFF fill bytes inside the scan. Valid scan data never has more than a
-    /// few, so such a run is damage, and the data stored there is lost.
+    /// Stretches inside the scan where the picture data was lost, in file order: runs of at least
+    /// <see cref="MinFillRun"/> 0xFF fill bytes or of one other repeated byte, and 4 KiB clusters of foreign data (see
+    /// <see cref="JunkScanner"/>). Valid scan data never looks like that, so the data stored there is lost. Where such a
+    /// stretch holds the marker that ends the scan, only the clusters of foreign data before it are skipped.
     /// </summary>
     public IReadOnlyList<FillRun> FillRuns { get; }
 
@@ -92,9 +109,29 @@ public sealed class EntropyData
         var checkpoints = new List<(int, int)> { (0, start) };
         int n = 0, i = start;
         byte? endMarker = null;
+        var junk = JunkScanner.Find(file, start, MinFillRun);
+        int nextJunk = 0;
 
         while (i < file.Length)
         {
+            if (nextJunk < junk.Count && i >= junk[nextJunk].Start)
+            {
+                var region = junk[nextJunk++];
+                // The marker ending the scan can share a cluster with foreign data after it (another picture's
+                // header): only the data before that cluster is skipped, and the rest is read as usual.
+                int end = region.End;
+                int marker = FindEndOfScan(file, i, end, continuePast);
+                if (marker >= 0)
+                    end = region.Kind == LostDataKind.Foreign ? marker / JunkScanner.ClusterSize * JunkScanner.ClusterSize : i;
+                if (end - i >= MinFillRun)
+                {
+                    fillRuns.Add(new FillRun(n, i, end - i, region.Kind));
+                    i = end;
+                    checkpoints.Add((n, i));
+                    continue;
+                }
+            }
+
             byte b = file[i];
             if (b != 0xFF)
             {
@@ -178,6 +215,21 @@ public sealed class EntropyData
         int length = (file[i + 2] << 8) | file[i + 3];
         int next = i + 2 + length;
         return length >= 2 && (next == file.Length || (next + 1 < file.Length && file[next] == 0xFF));
+    }
+
+    /// <summary>
+    /// Offset of the first marker in <paramref name="from"/>..<paramref name="to"/> − 1 (not before
+    /// <paramref name="continuePast"/>) that really ends the scan (see <see cref="IsEndOfScan"/>), or −1.
+    /// </summary>
+    private static int FindEndOfScan(byte[] file, int from, int to, int continuePast)
+    {
+        for (int k = Math.Max(from, continuePast); k < to && k + 1 < file.Length; k++)
+        {
+            if (file[k] == 0xFF && file[k + 1] != 0xFF && file[k + 1] != 0x00 && IsEndOfScan(file, k))
+                return k;
+        }
+
+        return -1;
     }
 
     private static HashSet<byte> BuildSegmentMarkers()

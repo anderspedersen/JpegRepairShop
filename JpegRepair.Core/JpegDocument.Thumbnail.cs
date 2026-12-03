@@ -57,13 +57,16 @@ public sealed class ThumbnailReference
 /// component, so for a run the right correction is the median difference between the preview and the MCUs' mean levels,
 /// and how well a run fits a place is what is left after taking that offset away.
 ///
-/// <see cref="FindThumbnail"/> looks for JPEG pictures inside the APP segments (each must end within its segment) and
-/// after the scan (MPF previews), smaller than the picture itself, and decodes them. A camera makes its preview by
+/// <see cref="FindThumbnail"/> looks for JPEG pictures inside the APP segments (each must end within its segment),
+/// after the scan (MPF previews), and before the picture's own header when that was found further into the file
+/// (damaged start: the EXIF block around a thumbnail can be unreadable while the thumbnail survives; there its end
+/// marker may be lost too, so it is taken to run up to the picture's header). They must be smaller than the picture
+/// itself, and they are decoded; one with more than <see cref="PreviewMaxDamaged"/> of its MCUs damaged is not used. A camera makes its preview by
 /// scaling the whole picture down, keeping the aspect ratio, so the picture is taken to be fitted inside the preview
 /// (letterboxed if the shapes differ) or, failing that, to fill it (cropped). Whether a preview really shows this
 /// picture is checked on the stream itself, which may be damaged from its first MCU on: for each of up to
 /// <see cref="ThumbnailMatchRows"/> MCU rows of the stream, the best correlation of their brightness with the preview's
-/// over every y − x the repair can use (<see cref="DpOffsetRange"/>; sideways shifts and colour offsets don't matter
+/// over every y − x the repair can use (<see cref="DpOffsetRange"/>, including how far data gaps reach back; sideways shifts and colour offsets don't matter
 /// to it); the median of these must be at least <see cref="ThumbnailMinMatch"/>. The largest preview that passes is used.
 /// </summary>
 public sealed partial class JpegDocument
@@ -72,9 +75,12 @@ public sealed partial class JpegDocument
     private const int ThumbnailMatchRows = 64;
     private const int ThumbnailMinSize = 32;
     private const int ThumbnailSamples = 4;            // bilinear samples per MCU and direction
+    private const double PreviewMaxDamaged = 0.01;     // share of a preview's MCUs that may be corrupt or missing
 
     /// <summary>The largest embedded preview that shows this picture (see the class remarks), or null.</summary>
-    public ThumbnailReference? FindThumbnail()
+    /// <param name="gapBack">How far back y − x may go because of data gaps (<see cref="DpOffsetRange"/>); stream rows
+    /// after a long gap only line up with the preview at offsets that far back.</param>
+    public ThumbnailReference? FindThumbnail(int gapBack = 0)
     {
         int perRow = Frame.McusPerRow;
         int stream = DataMcuCount();
@@ -94,7 +100,7 @@ public sealed partial class JpegDocument
         foreach (var preview in previews.OrderByDescending(p => (long)p.Width * p.Height))
         {
             Checkpoint();
-            var reference = Register(preview.Offset, preview.Width, preview.Height, preview.Planes, means);
+            var reference = Register(preview.Offset, preview.Width, preview.Height, preview.Planes, means, gapBack);
             if (reference != null)
                 return reference;
         }
@@ -268,14 +274,15 @@ public sealed partial class JpegDocument
 
     /// <summary>
     /// JPEG pictures embedded in the file (offset, length): inside the payload of every APP segment, each ending within
-    /// it, and after the scan. Bytes that only look like an SOI (for example the end of one segment followed by the
-    /// next) lead into the picture's own headers and scan, which these limits leave out.
+    /// it, after the scan, and before the picture's own header when that doesn't start the file (a picture there that
+    /// doesn't end before the header is taken to run up to it: its end marker may be lost). Bytes that only look like an SOI (for example the end of one
+    /// segment followed by the next) lead into the picture's own headers and scan, which these limits leave out.
     /// </summary>
     private List<(int Offset, int Length)> EmbeddedJpegs()
     {
         var source = File.Source;
         var found = new List<(int, int)>();
-        void Search(int from, int to)
+        void Search(int from, int to, bool openEnd = false)
         {
             to = Math.Min(to, source.Length);
             for (int i = Math.Max(0, from); i + 3 < to; i++)
@@ -283,6 +290,8 @@ public sealed partial class JpegDocument
                 if (source[i] != 0xFF || source[i + 1] != Markers.SOI || source[i + 2] != 0xFF)
                     continue;
                 int end = EmbeddedJpegEnd(source, i);
+                if (openEnd && (end < 0 || end > to))
+                    end = EmbeddedJpegEnd(source, i, to);
                 if (end > i && end <= to)
                 {
                     found.Add((i, end - i));
@@ -298,18 +307,23 @@ public sealed partial class JpegDocument
         }
 
         Search(File.Entropy.SourceEnd, source.Length);
+        int pictureStart = File.Segments.Count > 0 ? File.Segments.Min(s => s.Offset) : File.ScanDataOffset;
+        if (pictureStart > 0)
+            Search(0, pictureStart, openEnd: true);
         return found;
     }
 
     /// <summary>
     /// The end (just after EOI) of the JPEG picture starting at <paramref name="start"/>, found by walking its segments
-    /// and scans, or −1 if it doesn't hold a complete picture.
+    /// and scans, or −1 if it doesn't hold a complete picture. With <paramref name="openEnd"/> (an offset), the picture
+    /// is taken to run up to there once its headers lead to a scan: its scan data and end marker may be damaged.
     /// </summary>
-    private static int EmbeddedJpegEnd(byte[] source, int start)
+    private static int EmbeddedJpegEnd(byte[] source, int start, int openEnd = -1)
     {
+        int limit = openEnd >= 0 ? Math.Min(openEnd, source.Length) : source.Length;
         int i = start + 2;
         bool scanned = false;
-        while (i + 3 < source.Length)
+        while (i + 1 < limit)
         {
             if (source[i] != 0xFF)
                 return -1;
@@ -328,12 +342,16 @@ public sealed partial class JpegDocument
                 continue;
             }
 
+            if (i + 3 >= limit)
+                return -1;
             int length = (source[i + 2] << 8) | source[i + 3];
             if (length < 2)
                 return -1;
             i += 2 + length;
             if (marker != Markers.SOS)
                 continue;
+            if (openEnd >= 0)
+                return i < limit ? limit : -1;
 
             // Entropy-coded data up to the next marker that isn't stuffing or a restart marker.
             scanned = true;
@@ -357,6 +375,15 @@ public sealed partial class JpegDocument
             if (w < ThumbnailMinSize || h < ThumbnailMinSize || (long)w * h >= (long)Frame.Width * Frame.Height)
                 return null;
             var scan = ScanDecoder.Decode(file);
+            int count = file.Frame.McuCount, damaged = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (scan.Mcus[i].Status != McuStatus.Ok)
+                    damaged++;
+            }
+
+            if (damaged > count * PreviewMaxDamaged)
+                return null;    // a damaged preview would show wrong colours just where they are needed
             bgra = new JpegRenderer(file, scan.Layout, scan).RenderBgra();
             width = w;
             height = h;
@@ -389,7 +416,8 @@ public sealed partial class JpegDocument
     /// Places the preview on the picture (fitted inside, else filling it; see the class remarks) and checks that it shows
     /// this picture. Returns null if neither fit reaches <see cref="ThumbnailMinMatch"/>.
     /// </summary>
-    private ThumbnailReference? Register(int sourceOffset, int width, int height, float[][] planes, float[] means)
+    private ThumbnailReference? Register(int sourceOffset, int width, int height, float[][] planes, float[] means,
+        int gapBack)
     {
         var frame = Frame;
         int n = frame.Components.Count;
@@ -413,7 +441,7 @@ public sealed partial class JpegDocument
                 return values;
             }, _ => { });
 
-            float match = RowMatch(expected, within, means, n);
+            float match = RowMatch(expected, within, means, n, gapBack);
             if (match >= ThumbnailMinMatch && (best == null || match > best.Correlation))
                 best = new ThumbnailReference(sourceOffset, width, height, scale, x, y, match, n, expected, within);
         }
@@ -425,14 +453,14 @@ public sealed partial class JpegDocument
     /// How well the stream matches the preview's brightness whatever its shifts (see the class remarks): the median over
     /// up to <see cref="ThumbnailMatchRows"/> stream rows of the best correlation over every y − x the repair can use.
     /// </summary>
-    private float RowMatch(float[] expected, bool[] within, float[] means, int n)
+    private float RowMatch(float[] expected, bool[] within, float[] means, int n, int gapBack)
     {
         int perRow = Frame.McusPerRow;
         int positions = within.Length;
         int rows = means.Length / n / perRow;
         if (rows == 0)
             return 0;
-        var (offMin, offMax) = DpOffsetRange();
+        var (offMin, offMax) = DpOffsetRange(gapBack);
         int picked = Math.Min(ThumbnailMatchRows, rows);
         var best = new float[picked];
         Parallel.For(0, picked, k =>

@@ -162,6 +162,10 @@ public sealed partial class JpegDocument
     /// <item>The score is the smaller of the average gain on the rest of the start row and on the start of the next
     /// row, minus any gain before the start. A natural horizontal edge exactly on an MCU boundary gains on one row
     /// only, so it scores nothing (which also means a shift starting in the first few columns is not found).</item>
+    /// <item>A shift that starts in the first row has nothing above it there; it shows in the second row instead, which
+    /// differs from the first row from column 0 up to the start's column and matches it after that (both shifted). Its
+    /// score is the average gain on that part minus any gain on the rest of the second row. (It must start at least a
+    /// quarter of the way into the row, so there is enough of the second row to compare.)</item>
     /// <item>The fix is <see cref="EstimateDcShift"/> at the start; shifts under 4 levels are left alone.</item>
     /// </list>
     /// </summary>
@@ -176,7 +180,7 @@ public sealed partial class JpegDocument
 
         // 1. Candidate places.
         var positions = new List<int>();
-        for (int i = perRow; i < count; i += step)
+        for (int i = step; i < count; i += step)
             positions.Add(i);
         var found = new (double Improvement, int[]? Offsets)[positions.Count];
         Parallel.For(0, positions.Count, () => new ColourWindow(this, rows), (k, _, window) =>
@@ -208,7 +212,7 @@ public sealed partial class JpegDocument
             Checkpoint();
             int i = positions[k];
             var offsets = found[k].Offsets!;
-            int from = Math.Max(perRow, i - perRow), to = Math.Min(count, i + 2 * perRow);
+            int from = Math.Max(0, i - perRow), to = Math.Min(count, i + 2 * perRow);
             var gains = new double?[to - from];
             for (int p = from; p < to; p++)
                 gains[p - from] = ColourGain(rows, p, offsets);
@@ -216,7 +220,7 @@ public sealed partial class JpegDocument
 
             int start = -1;
             double bestSum = double.MinValue;
-            for (int q = Math.Max(perRow, i - perRow / 2); q <= Math.Min(count - 1, i + perRow / 2); q++)
+            for (int q = Math.Max(1, i - perRow / 2); q <= Math.Min(count - 1, i + perRow / 2); q++)
             {
                 double sum = 0;
                 for (int p = q; p < q + perRow; p++)
@@ -250,7 +254,8 @@ public sealed partial class JpegDocument
 
     /// <summary>
     /// The smaller of the average gain on the rest of the start row and on the next row up to one row's worth of MCUs,
-    /// minus any average gain before the start; null if either part has fewer than 3 MCUs to compare.
+    /// minus any average gain before the start; null if either part has fewer than 3 MCUs to compare. For a start in the
+    /// first row, see <see cref="FindColourShift(BoundaryRows)"/>.
     /// </summary>
     private double? SplitScore(int start, Func<int, double?> gain)
     {
@@ -271,6 +276,16 @@ public sealed partial class JpegDocument
             }
 
             return (sum, n);
+        }
+
+        if (start < perRow)
+        {
+            // Starts in the first row: only the second row can be compared (see FindColourShift).
+            var shifted = Add(perRow, start + perRow, gain);
+            var after = Add(start + perRow, 2 * perRow, gain);
+            if (shifted.Count < 3 || after.Count < 3)
+                return null;
+            return shifted.Sum / shifted.Count - Math.Max(0, after.Sum / after.Count);
         }
 
         var rest = Add(start, rowStart + perRow, gain);

@@ -95,10 +95,11 @@ public sealed class ScanDecodeResult : IMcuSource
 /// </summary>
 public static class ScanDecoder
 {
-    // Quantized DC/AC ranges that 8-bit baseline JPEG can represent (and our encoder can write back).
-    private const int MinDc = -1024;
-    private const int MaxDc = 1023;
+    // Quantized AC range that 8-bit baseline JPEG can represent (and our encoder can write back).
     private const int MaxAc = 1023;
+
+    // MCUs decoded after a gap in a restart interval that may be dropped as garbage before the codes fall back into step.
+    private const int MaxResyncMcus = 32;
 
     // Damaged files can produce thousands of errors; list the first ones and summarize the rest.
     private const int MaxReportedIssues = 200;
@@ -145,6 +146,9 @@ public static class ScanDecoder
             ? BuildSegments(entropy, interval, mcuCount, Report)
             : new List<Segment> { new(0, entropy.Bytes.Length, 0, mcuCount) };
 
+        // Where data was lost inside the scan (see EntropyData.FillRuns), as bit positions.
+        long[] gapBits = entropy.FillRuns.Select(r => (long)r.ByteIndex * 8).Distinct().ToArray();
+
         ranOut = false;
         bool frameComplete = false;
         for (int s = 0; s < segments.Count; s++)
@@ -165,9 +169,32 @@ public static class ScanDecoder
             reader.Position = (long)segment.StartByte * 8;
             Array.Clear(predictors);
 
+            // With a restart marker after this segment, the data after a gap in it belongs at the segment's end.
+            long gapAt = interval > 0 && !lastSegment ? FirstGapAfter(gapBits, (long)segment.StartByte * 8) : long.MaxValue;
+            if (gapAt >= limit)
+                gapAt = long.MaxValue;
+
             int m = first;
             while (m < end)
             {
+                if (reader.Position >= gapAt)
+                {
+                    long resume = reader.Position;
+                    int placed = PlaceAfterGap(reader, layout, dc, ac, gapAt, limit, m, end, interval, coefficients, mcus,
+                        predictors.Length);
+                    if (placed > 0)
+                    {
+                        string missing = end - placed > m ? $"MCUs {m}–{end - placed - 1} are missing, and " : "";
+                        Report(m, gapAt, $"Data was lost inside the restart interval ending at MCU {end - 1}: {missing}the {placed} " +
+                                         "MCU(s) after the lost data are placed before the next restart marker (their colours may be off).");
+                        m = end;
+                        break;
+                    }
+
+                    reader.Position = resume;
+                    gapAt = long.MaxValue;
+                }
+
                 if (m > first && interval > 0 && m % interval == 0)
                 {
                     // A restart marker between these intervals was lost; the encoder still restarted here.
@@ -192,6 +219,8 @@ public static class ScanDecoder
 
                 long start = reader.Position;
                 string? error = DecodeMcu(reader, layout, dc, ac, coefficients.AsSpan(m * perMcu, perMcu), predictors);
+                if (FirstGapAfter(gapBits, start) < reader.Position)
+                    error ??= "part of its data was lost (see the warnings).";
                 if (reader.Position > limit)
                 {
                     error ??= lastSegment ? "scan data ends in the middle of this MCU." : "runs into the next restart marker.";
@@ -275,6 +304,71 @@ public static class ScanDecoder
             issues.Add(new DecodeIssue(-1, 0, $"…and {suppressed} more problem(s) not listed."));
 
         return new ScanDecodeResult(layout, coefficients, mcus, issues, reader.Position);
+    }
+
+    /// <summary>The first gap (bit position) after <paramref name="bit"/>, or <see cref="long.MaxValue"/>.</summary>
+    private static long FirstGapAfter(long[] gapBits, long bit)
+    {
+        int i = Array.BinarySearch(gapBits, bit + 1);
+        if (i < 0)
+            i = ~i;
+        return i < gapBits.Length ? gapBits[i] : long.MaxValue;
+    }
+
+    /// <summary>
+    /// The rest of a restart interval comes after lost data, at bit <paramref name="from"/>: decodes it from there (new
+    /// DC predictors, as the real ones are unknown) to the restart marker at <paramref name="limit"/> and puts the MCUs
+    /// at the end of the interval, where the marker says they belong; MCUs <paramref name="m"/> up to them stay Missing.
+    /// The first MCUs after a gap are usually garbage until the Huffman codes fall back into step; if there are more
+    /// MCUs than positions left, those are the ones dropped (at most <see cref="MaxResyncMcus"/>). Returns the number of
+    /// MCUs placed, or 0 (nothing changed) if the decode doesn't end in step with the marker (the last MCU must be valid
+    /// and end in the marker's byte, the rest being padding) or has more MCUs than fit in the segment's last interval.
+    /// </summary>
+    private static int PlaceAfterGap(BitReader reader, McuLayout layout, HuffmanTable[] dc, HuffmanTable[] ac, long from,
+        long limit, int m, int end, int interval, short[] coefficients, McuInfo[] mcus, int components)
+    {
+        int perMcu = layout.CoefficientsPerMcu;
+        int room = end - Math.Max(m, (end - 1) / interval * interval);
+        if (room <= 0)
+            return 0;
+
+        var predictors = new int[components];
+        var decoded = new List<(short[] Coefficients, McuInfo Info)>();
+        reader.Position = from;
+        while (true)
+        {
+            long left = limit - reader.Position;
+            if (left <= 0 || left < 8 && reader.PeekBits((int)left) == (1 << (int)left) - 1)
+                break;
+            if (decoded.Count > room + MaxResyncMcus)
+                return 0;
+
+            long start = reader.Position;
+            var buffer = new short[perMcu];
+            string? error = DecodeMcu(reader, layout, dc, ac, buffer, predictors);
+            if (reader.Position > limit)
+                return 0;
+            decoded.Add((buffer, new McuInfo
+            {
+                BitOffset = start,
+                BitLength = (int)(reader.Position - start),
+                Status = error == null ? McuStatus.Ok : McuStatus.Corrupt,
+            }));
+        }
+
+        if (decoded.Count == 0 || decoded[^1].Info.Status != McuStatus.Ok || decoded.Count > room + MaxResyncMcus)
+            return 0;
+
+        int count = Math.Min(decoded.Count, room);
+        for (int k = 0; k < count; k++)
+        {
+            var (values, info) = decoded[decoded.Count - count + k];
+            int at = end - count + k;
+            values.CopyTo(coefficients.AsSpan(at * perMcu, perMcu));
+            mcus[at] = info;
+        }
+
+        return count;
     }
 
     /// <summary>
@@ -364,11 +458,10 @@ public static class ScanDecoder
 
             int component = blocks[b].ComponentIndex;
             int value = predictors[component] + (s == 0 ? 0 : Extend(r.ReadBits(s), s));
-            if (value is < MinDc or > MaxDc)
-            {
-                error ??= $"DC value {value} out of range in block {b}.";
-                value = Math.Clamp(value, MinDc, MaxDc);
-            }
+            // A DC outside the baseline range is kept as it is, in the predictor too: it is almost always a colour
+            // offset from earlier damage, which a colour fix takes out again. Clamping would lose the overflow and
+            // shift the colour of every later MCU (the encoder clamps when it writes).
+            value = Math.Clamp(value, short.MinValue, short.MaxValue);
 
             predictors[component] = value;
             block[0] = (short)value;

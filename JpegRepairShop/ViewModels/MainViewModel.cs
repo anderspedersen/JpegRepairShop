@@ -431,6 +431,7 @@ public sealed partial class MainViewModel : ObservableObject
 
     /// <summary>Speed of "Fix all": Fast at first, then the last one the user restarted with (for this session).</summary>
     private FixAllSpeed _fixAllSpeed = FixAllSpeed.Fast;
+    private bool _fixAllUsePreview = true;   // developer setting in the Fix all window
 
     /// <summary>
     /// "Fix all" (see <see cref="FixAllRunner"/>) in a window that shows progress and can pause or stop it. Every fix
@@ -441,7 +442,10 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task FixAll()
     {
         var doc = Document!;
-        var window = new FixAllWindow { Owner = Application.Current.MainWindow, Title = "Fix all", Speed = _fixAllSpeed };
+        var window = new FixAllWindow
+        {
+            Owner = Application.Current.MainWindow, Title = "Fix all", Speed = _fixAllSpeed, UsePreview = _fixAllUsePreview,
+        };
         var closed = new TaskCompletionSource();
         window.Closed += (_, _) => closed.TrySetResult();
         var watch = Stopwatch.StartNew();
@@ -455,7 +459,8 @@ public sealed partial class MainViewModel : ObservableObject
             while (true)
             {
                 int undoStart = doc.UndoCount;
-                current = new FixAllRunner(doc, window.Speed, new FixAllWindowProgress(window, mcu => SelectedMcu = mcu));
+                current = new FixAllRunner(doc, window.Speed, new FixAllWindowProgress(window, mcu => SelectedMcu = mcu),
+                    window.UsePreview);
                 runner = current;
                 await current.RunAsync();
 
@@ -467,6 +472,7 @@ public sealed partial class MainViewModel : ObservableObject
                 while (doc.UndoCount > undoStart)
                     doc.Undo();
                 _fixAllSpeed = window.Speed;
+                _fixAllUsePreview = window.UsePreview;
                 window.BeginRun();
             }
 
