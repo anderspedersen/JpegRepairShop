@@ -42,6 +42,7 @@ public partial class BulkRepairWindow : Window
     private static string? _lastInput, _lastOutput, _lastReference;
     private static bool _lastFill = true;
     private static bool _lastAllFiles;
+    private static bool _lastUsePreview = true;   // developer setting
 
     private readonly ObservableCollection<BulkRepairItem> _items = [];
     private readonly StringBuilder _fullLog = new();
@@ -67,6 +68,9 @@ public partial class BulkRepairWindow : Window
         Speed = speed;
         FillCheck.IsChecked = _lastFill;
         AllFilesCheck.IsChecked = _lastAllFiles;
+        // Developer setting: only in builds with the performance log.
+        PreviewCheck.Visibility = PerfLog.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        PreviewCheck.IsChecked = _lastUsePreview;
         ReferenceBox.Text = _lastReference ?? "";
         if (_lastOutput != null)
         {
@@ -218,10 +222,12 @@ public partial class BulkRepairWindow : Window
         _lastReference = referencePath.Length > 0 ? referencePath : null;
         _lastFill = FillCheck.IsChecked == true;
         _lastAllFiles = AllFilesCheck.IsChecked == true;
+        _lastUsePreview = PreviewCheck.IsChecked == true;
         _outputFolder = output;
 
         var options = new Options(output, sameFolder, Speed, FillCheck.IsChecked == true, reference,
-            referencePath.Length > 0 ? Path.GetFileName(referencePath) : null);
+            referencePath.Length > 0 ? Path.GetFileName(referencePath) : null,
+            UsePreview: !PerfLog.Enabled || PreviewCheck.IsChecked == true);
         await RunAsync(files, input, options);
     }
 
@@ -268,7 +274,7 @@ public partial class BulkRepairWindow : Window
     }
 
     private sealed record Options(string Output, bool SameFolder, FixAllSpeed Speed, bool Fill, byte[]? Reference,
-                                  string? ReferenceName);
+                                  string? ReferenceName, bool UsePreview = true);
 
     private enum Outcome { Repaired, Unchanged, Skipped, Stopped, NotSupported, Failed }
 
@@ -298,6 +304,8 @@ public partial class BulkRepairWindow : Window
         Log($"Repairing {files.Count} {(_lastAllFiles ? "file(s), whatever their ending," : "picture(s)")} in {input}");
         Log($"Saving to {options.Output}{(options.SameFolder ? " (\"_fixed\" added to the names)" : "")}");
         Log($"Repair: {speedName}; fill the holes: {(options.Fill ? "yes" : "no")}; reference photo: {options.ReferenceName ?? "none"}");
+        if (!options.UsePreview)
+            Log("Embedded previews: off (developer setting)");
         Log("");
 
         var counts = new Dictionary<Outcome, int>();
@@ -495,7 +503,7 @@ public partial class BulkRepairWindow : Window
         // Fix all.
         if (frame.McuRows > 1)
         {
-            var runner = new FixAllRunner(doc, options.Speed, new FixAllProgress(this, gate));
+            var runner = new FixAllRunner(doc, options.Speed, new FixAllProgress(this, gate), options.UsePreview);
             await runner.RunAsync();
             if (runner.Failed)
                 Log($"  Fix all {runner.Reason}; the fixes made before that are kept.");
@@ -554,19 +562,42 @@ public partial class BulkRepairWindow : Window
                 return Outcome.Unchanged;
             }
 
-            File.Copy(path, target, overwrite: true);
+            try
+            {
+                File.Copy(path, target, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                TryDelete(target);
+                Log($"  Could not be copied: {ex.Message}");
+                return Outcome.Failed;
+            }
+
             Log(problems == 0
                 ? $"  No damage found; copied unchanged as {Path.GetFileName(target)}."
                 : $"  Nothing could be repaired; copied unchanged as {Path.GetFileName(target)}.");
             return Outcome.Unchanged;
         }
 
+        byte[] saved;
         try
         {
-            File.WriteAllBytes(target, doc.Save());
+            saved = doc.Save();
         }
         catch (JpegEncodeException ex)
         {
+            Log($"  Could not be saved: {ex.Message}");
+            return Outcome.Failed;
+        }
+
+        try
+        {
+            File.WriteAllBytes(target, saved);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // E.g. a full disk: the file is created, then the write fails. Don't leave an empty or partial file behind.
+            TryDelete(target);
             Log($"  Could not be saved: {ex.Message}");
             return Outcome.Failed;
         }
@@ -663,6 +694,18 @@ public partial class BulkRepairWindow : Window
     {
         OverallBar.Value = pictures;
         SetTaskbarProgress(TaskbarItemProgressState.Normal, _items.Count > 0 ? pictures / _items.Count : 0);
+    }
+
+    /// <summary>Deletes a partly written output file, if it can.</summary>
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>Adds a line to the log shown in the window and to the saved log.</summary>

@@ -20,10 +20,30 @@ public partial class FixAllWindow : Window
     private TaskCompletionSource? _question; // set while asking whether to restart with another speed
     private bool _settingSpeed;
     private FixAllSpeed _runningSpeed;
+    private bool _runningUsePreview = true;
 
     public FixAllWindow()
     {
         InitializeComponent();
+        // Developer setting: only in builds with the performance log.
+        PreviewCheck.Visibility = PerfLog.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        UsePreview = true;
+    }
+
+    /// <summary>
+    /// Whether Fix all may use embedded previews (developer setting, see <see cref="PerfLog.Enabled"/>; always true in
+    /// other builds). Setting it doesn't ask anything (for the value to start with).
+    /// </summary>
+    public bool UsePreview
+    {
+        get => !PerfLog.Enabled || PreviewCheck.IsChecked == true;
+        set
+        {
+            _settingSpeed = true;
+            PreviewCheck.IsChecked = value;
+            _settingSpeed = false;
+            _runningUsePreview = value;
+        }
     }
 
     /// <summary>Pause/stop control shared with the searches (a new one for every run).</summary>
@@ -62,6 +82,7 @@ public partial class FixAllWindow : Window
         Gate = new WorkGate();
         RestartRequested = false;
         _runningSpeed = Speed;
+        _runningUsePreview = UsePreview;
         _paused = null;
         PauseButton.Content = "Pause";
         PauseButton.IsEnabled = true;
@@ -79,22 +100,36 @@ public partial class FixAllWindow : Window
             return;
 
         string name = Speed switch { FixAllSpeed.Slow => "Slow", FixAllSpeed.VerySlow => "Very slow", _ => "Fast" };
+        if (!AskRestart($"Start Fix all again with \u201c{name}\u201d?"))
+            Speed = _runningSpeed;
+    }
+
+    private void OnPreviewChanged(object sender, RoutedEventArgs e)
+    {
+        if (_settingSpeed || _finished || UsePreview == _runningUsePreview)
+            return;
+
+        if (!AskRestart(UsePreview ? "Start Fix all again using embedded previews?" : "Start Fix all again without embedded previews?"))
+            UsePreview = _runningUsePreview;
+    }
+
+    /// <summary>Asks whether to restart with the changed setting; on yes, stops the run for a restart.</summary>
+    private bool AskRestart(string question)
+    {
         _question = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var answer = MessageBox.Show(this, $"Start Fix all again with \u201c{name}\u201d? The fixes made so far are undone.",
+        var answer = MessageBox.Show(this, $"{question} The fixes made so far are undone.",
             "Fix all", MessageBoxButton.YesNo, MessageBoxImage.Question);
-        if (answer == MessageBoxResult.Yes)
+        bool yes = answer == MessageBoxResult.Yes;
+        if (yes)
         {
             RestartRequested = true;
             StopRun("Starting again…");
         }
-        else
-        {
-            Speed = _runningSpeed;
-        }
 
-        var question = _question;
+        var open = _question;
         _question = null;
-        question.TrySetResult();
+        open.TrySetResult();
+        return yes;
     }
 
     private void SetSpeedEnabled(bool enabled)
@@ -102,6 +137,7 @@ public partial class FixAllWindow : Window
         FastRadio.IsEnabled = enabled;
         SlowRadio.IsEnabled = enabled;
         VerySlowRadio.IsEnabled = enabled;
+        PreviewCheck.IsEnabled = enabled;
     }
 
     public CancellationToken Token => Gate.Token;

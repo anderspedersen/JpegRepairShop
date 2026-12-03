@@ -29,6 +29,39 @@ public class ThumbnailTests
     }
 
     [Fact]
+    public void Previews_before_a_damaged_start_of_the_file_are_found()
+    {
+        // The SOI and the start of the EXIF block are gone, so the header is found by searching for markers and the
+        // previews no longer lie inside a readable APP segment.
+        var bytes = TestFiles.Read(TestFiles.Photo);
+        Array.Clear(bytes, 0, 64);
+        var doc = JpegDocument.Decode(bytes);
+
+        var preview = doc.FindThumbnail();
+
+        Assert.NotNull(preview);
+        Assert.Equal(640, preview.Width);
+    }
+
+    [Fact]
+    public void A_damaged_preview_is_not_used()
+    {
+        // Bits flipped all over the 640 × 480 preview's image data (it lies from about 2900 to 41500): the 160 × 120
+        // one is used instead.
+        var bytes = TestFiles.Read(TestFiles.Photo);
+        for (int i = 10000; i < 30000; i += 40)
+        {
+            if (bytes[i] is not (0xFF or 0xEF or 0x00) && bytes[i - 1] != 0xFF)
+                bytes[i] ^= 0x10;
+        }
+
+        var preview = JpegDocument.Decode(bytes).FindThumbnail();
+
+        Assert.NotNull(preview);
+        Assert.Equal(160, preview.Width);
+    }
+
+    [Fact]
     public void Intact_photo_keeps_its_colours()
     {
         var doc = LoadPhoto();

@@ -170,4 +170,82 @@ public class DpFixTests
         Assert.InRange(result.Index, Place - 2, Place + 2);
         Assert.InRange(result.ColourFix![0], -22, -18);
     }
+
+    [Fact]
+    public void Scan_reader_reports_long_runs_of_fill_bytes()
+    {
+        byte[] file = [0x12, 0x34, .. Enumerable.Repeat((byte)0xFF, 600), 0x56, 0xFF, 0x00,
+            .. Enumerable.Repeat((byte)0xFF, 10), 0x78, 0xFF, 0xD9];
+
+        var entropy = EntropyData.Extract(file, 0);
+
+        Assert.Equal(new FillRun(2, 2, 600), Assert.Single(entropy.FillRuns));
+        // The long run is skipped whole; the short one's last 0xFF is read with the byte after it, as damaged data.
+        Assert.Equal([0x12, 0x34, 0x56, 0xFF, 0xFF], entropy.Bytes);
+    }
+
+    [Fact]
+    public void Lost_cluster_of_fill_bytes_gets_its_blanks_where_the_data_was()
+    {
+        // 8 KiB of 0xFF in the middle of the scan (about 300 MCUs, more than the usual −256 range): the reader skips
+        // the run, so that data is missing and everything after it is about 3 rows too early.
+        var original = LoadPhoto();
+        var bytes = TestFiles.Read(TestFiles.Photo);
+        const int at = 200704, length = 8192;
+        Array.Fill(bytes, (byte)0xFF, at, length);
+        var doc = JpegDocument.Decode(bytes);
+        var run = Assert.Single(doc.File.Entropy.FillRuns);
+        Assert.Equal(at, run.SourceOffset);
+        Assert.Equal(length, run.Length);
+
+        var plan = doc.PlanDpFix();
+
+        Assert.InRange(plan.Inserted - plan.Removed, 250, 400);
+        ApplyPlan(doc, plan);
+        // Rows well below the gap are back in place: same AC coefficients as the intact picture.
+        Assert.True(SameAcShare(doc, original, 9000, 9300) > 0.95);
+        Assert.True(SameAcShare(doc, original, 14000, 14300) > 0.95);
+    }
+
+    [Fact]
+    public void Stream_short_by_more_than_the_range_is_still_lined_up()
+    {
+        // Until 30 Nov 2026 a stream more than 256 MCUs short had no path through the search and got no edits.
+        var doc = LoadPhoto();
+        doc.Remove(Place, 400);
+
+        var plan = doc.PlanDpFix();
+
+        Assert.NotEmpty(plan.Edits);
+        ApplyPlan(doc, plan);
+        int right = 0, placed = 0;
+        for (int i = Place + 300; i < Place + 600; i++)
+        {
+            if (doc[i].IsInserted)
+                continue;
+            placed++;
+            if ((doc[i].SourceIndex - i) % doc.Frame.McusPerRow == 0)
+                right++;
+        }
+
+        Assert.True(right > 0.95 * placed, $"{right} of {placed} MCUs in their column");
+    }
+
+    /// <summary>Share of the positions <paramref name="from"/>..<paramref name="to"/> − 1 whose AC coefficients are the same in both.</summary>
+    private static double SameAcShare(JpegDocument doc, JpegDocument original, int from, int to)
+    {
+        int same = 0;
+        for (int i = from; i < to; i++)
+        {
+            var a = doc.GetCoefficients(i);
+            var b = original.GetCoefficients(i);
+            bool equal = true;
+            for (int k = 0; k < a.Length && equal; k++)
+                equal = k % 64 == 0 || a[k] == b[k];
+            if (equal)
+                same++;
+        }
+
+        return (double)same / (to - from);
+    }
 }

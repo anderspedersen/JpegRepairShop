@@ -103,6 +103,26 @@ public class DocumentTests
     }
 
     [Fact]
+    public void Colour_shift_after_a_band_of_blanks_is_estimated_across_it()
+    {
+        // Two rows' worth of MCUs replaced by blanks where they were (lost data), and the colours after them shifted.
+        var doc = LoadPhoto(out _);
+        int perRow = doc.Frame.McusPerRow;
+        int index = 40 * perRow + 37;
+        doc.Remove(index, 2 * perRow);
+        doc.InsertBlank(index, 2 * perRow);
+        int after = index + 2 * perRow;
+        doc.AdjustDc(after, [20, -6, 9]);
+
+        var deltas = doc.EstimateDcShift(after);
+
+        // Across a 16-pixel gap the picture itself differs a little: up to 4 steps (2.5 levels at q0 5) either way.
+        Assert.InRange(deltas[0], -24, -16);
+        Assert.InRange(deltas[1], 2, 10);
+        Assert.InRange(deltas[2], -13, -5);
+    }
+
+    [Fact]
     public void Repeated_nudges_at_one_mcu_become_one_undo_step()
     {
         var doc = LoadPhoto(out var original);

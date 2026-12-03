@@ -510,6 +510,13 @@ public sealed partial class JpegDocument : IMcuSource
     ///
     /// MCUs that look like garbage are left out, on both sides (see <see cref="ColourFixSkips"/>): garbage that decoded
     /// without errors would otherwise pull the median.
+    ///
+    /// Where the MCU above holds no picture data (a blank, a missing or corrupt MCU), the comparison reaches across it to
+    /// the nearest MCU in the same column that does, however far up, so the colours after a band of blanks (lost data)
+    /// can still be estimated: after lost data the DC values carry on from wherever the decoder was, so without an
+    /// estimate the colour is off by an arbitrary amount, while the estimate's error only grows with the height of the
+    /// band (about one level per MCU row). Across such a gap the edges are compared as they are, without extrapolating:
+    /// a gradient doesn't carry that far.
     /// </summary>
     public int[] EstimateDcShift(int index) => EstimateDcShift(index, ColourFixSkips());
 
@@ -536,7 +543,7 @@ public sealed partial class JpegDocument : IMcuSource
         int components = frame.Components.Count;
         var result = new int[components];
         int perRow = frame.McusPerRow;
-        if (index < perRow || index >= Math.Min(_mcus.Count, frame.McuCount))
+        if (index < 0 || index >= Math.Min(_mcus.Count, frame.McuCount))
             return result;
 
         var differences = new List<(float Difference, float Roughness)>[components];
@@ -549,11 +556,19 @@ public sealed partial class JpegDocument : IMcuSource
 
         for (int k = index; k < end; k++)
         {
-            if (!CountsAsDecoded(_mcus[k - perRow]) || !CountsAsDecoded(_mcus[k])
-                || skip.Contains(_mcus[k - perRow]) || skip.Contains(_mcus[k]))
+            // In the first row there is nothing above; a shift starting there is measured on the second row.
+            if (k < perRow || !CountsAsDecoded(_mcus[k]) || skip.Contains(_mcus[k]))
                 continue;
 
-            ComponentSamples(k - perRow, above);
+            // The nearest MCU above with picture data, across a gap of blanks or missing or corrupt MCUs.
+            int up = k - perRow;
+            while (up - perRow >= 0 && !CountsAsDecoded(_mcus[up]))
+                up -= perRow;
+            if (!CountsAsDecoded(_mcus[up]) || skip.Contains(_mcus[up]))
+                continue;
+            bool across = up != k - perRow;
+
+            ComponentSamples(up, above);
             ComponentSamples(k, current);
 
             // Only the part of the MCU that is inside the image.
@@ -573,8 +588,8 @@ public sealed partial class JpegDocument : IMcuSource
                 {
                     float gradientAbove = above[last + x] - above[secondLast + x];
                     float gradientBelow = current[second + x] - current[first + x];
-                    float edgeAbove = above[last + x] + 0.5f * gradientAbove;
-                    float edgeBelow = current[first + x] - 0.5f * gradientBelow;
+                    float edgeAbove = across ? above[last + x] : above[last + x] + 0.5f * gradientAbove;
+                    float edgeBelow = across ? current[first + x] : current[first + x] - 0.5f * gradientBelow;
                     float roughness = Math.Abs(gradientAbove) + Math.Abs(gradientBelow) + Math.Abs(gradientAbove - gradientBelow);
                     differences[c].Add((edgeAbove - edgeBelow, roughness));
                 }

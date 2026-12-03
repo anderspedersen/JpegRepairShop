@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.Intrinsics;
 
 namespace JpegRepair.Core;
@@ -15,9 +16,9 @@ public readonly record struct DpStep(int Index, int Shift, int ColourEnd = 0)
 }
 
 /// <summary>
-/// How thoroughly <see cref="JpegDocument.PlanDpFix"/> searches: <see cref="Fast"/> keeps one path per state and never
-/// goes back; <see cref="Slow"/> and <see cref="VerySlow"/> keep 5 and 15 paths per state and go back where rows end up
-/// shifted against the picture's edges (see the remarks on <see cref="JpegDocument.PlanDpFix"/>).
+/// How thoroughly <see cref="JpegDocument.PlanDpFix"/> searches: <see cref="Fast"/>, <see cref="Slow"/> and
+/// <see cref="VerySlow"/> keep 1, 5 and 15 paths per state, plus one for a settled path (see the remarks on
+/// <see cref="JpegDocument.PlanDpFix"/>).
 /// </summary>
 public enum FixAllSpeed
 {
@@ -52,8 +53,13 @@ public sealed record DpPlan(IReadOnlyList<DpStep> Steps, double Cost, ThumbnailR
 /// mean absolute value, Y + ½(Cb + Cr);</item>
 /// <item>a colour term: the size of the best offset, or of its change from the previous MCU's best offset if that is
 /// smaller, so a run of MCUs with the same wrong colour pays once;</item>
-/// <item>the seam to the MCU placed at x − 1 in the same way (left/right sample columns, offset removed), except at
-/// the start of a row: a shift left in the picture breaks every row there;</item>
+/// <item>the difference to the MCU placed at x − 1: the seam in the same way (left/right sample columns, offset
+/// removed) plus <see cref="DpRowStartColourShare"/> of the size of that offset, times <see cref="DpLeftSeamWeight"/>,
+/// except at the start of a row: a shift left in the picture breaks every row there. The colour share matters where
+/// nothing above or below pins a stretch of stream down (a band between tall runs of blanks): stream neighbours stay
+/// neighbours at any alignment except the pair a row end splits, and the picture's right and left edges often differ
+/// mostly in level, which the seam alone would not see. A colour step between neighbours from damage costs it once;
+/// such MCUs are usually damaged anyway;</item>
 /// <item>at most <see cref="DpCap"/>, so garbage and strong picture edges cost a bounded amount;</item>
 /// <item>at the start of a row, where the MCU before is at the end of the row above: the picture's right and left
 /// edges usually look different, while two MCUs that were neighbours in the stream look alike when the rows are
@@ -65,8 +71,9 @@ public sealed record DpPlan(IReadOnlyList<DpStep> Steps, double Cost, ThumbnailR
 /// MCU <see cref="DpRemoveEach"/> and each further blank <see cref="DpCap"/> (as much as the worst MCU; the MCU below a
 /// blank also costs <see cref="DpCap"/>), so swapping MCUs for blanks never pays. A run of removals is never directly followed by
 /// a run of inserts or the other way round. All costs are in units of the median seam of the stream as it is (each MCU
-/// against the one a row earlier). Without a preview the first row is taken as it is; with one, the first row can be
-/// edited too, judged by the left seams and the preview alone (it has nothing above it). Removing what is left of the
+/// against the one a row earlier). The first row can be edited too, judged by the left seams (which count the colour
+/// difference, so the picture's edges show) and the preview, if any, alone: it has nothing above it. Damage in the first
+/// row would otherwise only show in the row below, where an edit to undo it already costs a misaligned row. Removing what is left of the
 /// stream after the last position is free. Neither those MCUs nor blanks after the last placed MCU are part of the plan.
 ///
 /// Colour starts (only when asked for): along the final path, every placed MCU has its best colour offsets against the MCU above. Where they
@@ -76,40 +83,52 @@ public sealed record DpPlan(IReadOnlyList<DpStep> Steps, double Cost, ThumbnailR
 /// it comes to at least 4 levels (<see cref="FixColourShiftOver"/>). Places where an edit already fixes the colours
 /// are left out.
 ///
-/// Each state keeps up to 1, 5 or 15 paths (<see cref="FixAllSpeed"/>): the cheapest ones with different numbers of
+/// Each state keeps up to 2, 6 or 16 paths (<see cref="FixAllSpeed"/>): the cheapest ones with different numbers of
 /// removed MCUs (and
 /// so, at the same y − x, different numbers of blanks). Costs don't depend on that number; it only keeps paths with
 /// different edits from being merged into one.
 ///
-/// Paths that reach the same state with the same number of removed MCUs are merged, keeping the cheaper one so far.
-/// That can lock in a pattern: once a row has edits that cancel out within it, repeating them in every row below costs
-/// a few edits per row, while dropping them costs one row of mismatch at once and only pays off in the rows after it,
-/// so the path that drops them is always the one thrown away. After the search,
-/// <see cref="DpSearch.DropRepeatedPatterns"/> therefore tries dropping each run of such rows and keeps the change if
-/// the exact cost of the whole layout goes down.
-///
-/// Merging can also lose the path that ends a damaged stretch with the rows lined up against the picture's edges,
-/// for the same reason. During a Slow or Very slow search, after each row the best path's last
-/// <see cref="DpBacktrackRows"/> rows are
-/// therefore checked (<see cref="DpSearch.FindMisalignment"/>): if at every row start the MCU and the one before it
-/// look alike, and the rows have a big jump between neighbouring MCUs (at least <see cref="DpBacktrackJump"/> times the
-/// median difference between stream neighbours) at the same column, that jump is taken to be the picture's edge. The
-/// search then goes back to the start of those rows, lowers the cost of every state whose next MCU is the one after
-/// the jump (or a whole number of rows from it) by <see cref="DpBacktrackBonus"/> and goes on from there. It does not
-/// check again until it is <see cref="DpBacktrackRows"/> rows past that point, and backtracks at most
-/// <see cref="DpBacktrackMax"/> times.
+/// The cost of placing an MCU depends on what the path has a row above it, which the state doesn't hold. A path is
+/// settled when its last edit is at least a row back: then its row above matches its y − x for the whole next row, so
+/// two settled paths in the same state have the same future costs and merging them is exact. A path with an edit
+/// within the last row can be cheaper so far only because costs it has set up are still to come: with blanks added at
+/// the start of a band and as many MCUs removed a little later, the MCUs it put in the row above are shifted against
+/// the ones it places now, and the rest of the row pays for that. So settled and unsettled paths are kept apart (one
+/// slot more than the speed's count), and an unsettled path never pushes out a state's only settled path. This also
+/// keeps the path that stops repeating a pattern of edits that cancel out within each row (dropping it costs a row
+/// of mismatch at once and only pays off below), and the path that ends a damaged stretch with the rows lined up
+/// against the picture's edges.
 ///
 /// With an embedded preview that registers against the top of the picture (<see cref="FindThumbnail"/>), the stream is
 /// cut into runs (between corrupt MCUs, at most a row long), and for each run and each y − x the preview says how well
 /// the whole run fits there: the mean, over the run's MCUs, of the difference between the preview's mean levels at x
 /// and the MCU's (averaged with its two stream neighbours), after taking away the colour offset that fits the run best
 /// at that y − x, Y + ½(Cb + Cr), at most <see cref="DpThumbCap"/> levels per MCU (an MCU the preview doesn't cover counts
-/// as the cap). The preview is compared at the same y − x and at whole MCU rows from it, up to one preview pixel's worth,
-/// and the best counts: a small preview, registered on a few rows, can't tell the rows apart that finely. Placing an MCU
+/// as the cap). The preview is compared at the same y − x, at whole MCU rows from it up to one preview pixel's worth,
+/// and at single MCUs to either side up to one preview pixel's worth (rounded, so none for a preview whose pixel is less
+/// than half an MCU wide), and the best counts: a small preview, registered on a few rows, can't tell rows or columns
+/// apart that finely, and only biases the search where its pixels straddle MCUs. Placing an MCU
 /// costs <see cref="DpThumbWeight"/> × how much worse its run fits at that y − x than at the run's best one; a blank
 /// costs <see cref="DpThumbBlank"/>. Taking the mean over the whole run matters: compared MCU by MCU, the preview's
 /// noise (a few levels per MCU) is larger than the seams' unit on a clean photo, and the search then trades seams for
 /// small gains on the preview, deleting and inserting MCUs in rows that are not damaged at all.
+///
+/// Data gaps: where the scan reader skipped lost data (a long run of 0xFF fill bytes or of one repeated byte, or foreign
+/// data; <see cref="EntropyData.FillRuns"/>), the picture data stored there is known to be missing. At the stream MCUs
+/// next to such a gap (<see cref="DpGapBefore"/> before to <see cref="DpGapAfter"/> after the first MCU decoded from
+/// after it) blanks cost only
+/// <see cref="DpGapBlank"/> each (no opening cost, no preview term), up to <see cref="GapBlankLimit"/> of them per gap
+/// on a path, counted over all its runs (more cost as much as other blanks), and an MCU below such a blank costs
+/// <see cref="DpGapBelow"/> instead of the cap. That is more than a typical placed MCU, so pushing MCUs out at the bottom
+/// with extra blanks doesn't pay, and far less than a blank at the end of the picture, so the blanks for the missing data
+/// go where it was lost. The range of y − x reaches back far enough for 1½ times the gap's estimated number of MCUs (its
+/// bytes over the bytes per MCU of the rows around it; that varies within a picture) plus a row. Not done for pictures
+/// with restart markers, whose decode already accounts for lost data at each marker.
+///
+/// When the stream runs out before the last position, the path ends there: the positions left are blanks, which cost
+/// what blanks at the end cost in the search (<see cref="DpOpen"/>, then the cap each, plus the preview term). Before
+/// (until 30 Nov 2026) the path had to reach the last position within the range of y − x, so a picture whose stream was
+/// short by more than that (445c3ddc: 16 KiB of fill, ~350 MCUs, range −256) had no path at all and got no edits.
 ///
 /// What is above a position depends on the path, so the DP keeps, per state, a pointer into a shared list of edit
 /// records (position, y − x after it, insert or not); the MCU at x − W is found by walking back to the record in effect
@@ -127,11 +146,6 @@ public sealed partial class JpegDocument
     private const float DpRowStartWeight = 1f;
     private const float DpRowStartThreshold = 4f;
     private const float DpRowStartColourShare = 0.5f;
-    private const int DpPatternRounds = 20;
-    private const int DpBacktrackRows = 3;
-    private const float DpBacktrackJump = 8f;     // times the median difference of stream neighbours
-    private const float DpBacktrackBonus = 150f;
-    private const int DpBacktrackMax = 100;
     private const int DpRowsBack = 1;     // y − x down to −1 row (inserts)
     private const int DpRowsAhead = 3;    // y − x up to +3 rows (removals)
     private const int DpMinBack = 256;    // ... but at least this many MCUs (narrow pictures)
@@ -145,6 +159,15 @@ public sealed partial class JpegDocument
     private const float DpThumbCap = 16f;   // levels
     private const float DpThumbBlank = 8f;  // levels
     private const int DpThumbMinRun = 8;
+    private const float DpGapBlank = 3f;    // a blank where data is known to be missing
+    private const float DpGapBelow = 1f;    // the MCU below such a blank
+    private const int DpGapBefore = 2;      // stream MCUs before the first one after a gap where its blanks may go
+    private const int DpGapAfter = 16;      // ... and after it (the decode needs a few MCUs to get back in step)
+    private const int DpGapMaxRuns = 64;    // fill runs looked at, at most
+    private const int DpGapExtra = 8;       // cheap blanks at a gap beyond 1½ times its estimate
+
+    /// <summary>Value of <see cref="DpSearch.Lookup"/> (and of the final layout) for a blank inserted at a data gap.</summary>
+    private const int GapBlank = -3;
 
     private const int LayerPlaced = 0, LayerInserted = 1, LayerRemoved = 2;
     private const float NoPath = float.PositiveInfinity;
@@ -171,9 +194,33 @@ public sealed partial class JpegDocument
         Checkpoint();
         float unit = samples.MedianSeam(perRow);
 
-        var (offMin, offMax) = DpOffsetRange();
+        var gaps = FindDataGaps(streamLength);
+        // Gaps add up: below the second gap the stream is behind by both losses.
+        int gapBack = gaps.Count == 0 ? 0 : gaps.Sum(g => g.Mcus * 3 / 2) + perRow;
+        var (offMin, offMax) = DpOffsetRange(gapBack);
+        if (PerfLog.Enabled)
+        {
+            PerfLog.Line($"DP: stream {streamLength} MCUs for {positions} positions, y − x {offMin}..{offMax}, " +
+                         $"unit {unit:0.00}");
+            foreach (var (index, mcus) in gaps)
+                PerfLog.Line($"DP: data gap before stream MCU {index}: about {mcus} MCUs lost, " +
+                             $"{GapBlankLimit(mcus, perRow)} cheap blanks");
+        }
 
-        var reference = useThumbnail ? FindThumbnail() : null;
+        (int Limit, int Id)[]? gapAt = null;
+        if (gaps.Count > 0)
+        {
+            gapAt = new (int, int)[streamLength + 1];
+            for (int g = 0; g < gaps.Count; g++)
+            {
+                var (index, mcus) = gaps[g];
+                int limit = GapBlankLimit(mcus, perRow);
+                for (int y = Math.Max(0, index - DpGapBefore); y <= Math.Min(streamLength, index + DpGapAfter); y++)
+                    gapAt[y] = (limit, g + 1);
+            }
+        }
+
+        var reference = useThumbnail ? FindThumbnail(gapBack) : null;
         Checkpoint();
         var thumbnail = reference == null
             ? null
@@ -181,11 +228,23 @@ public sealed partial class JpegDocument
         Checkpoint();
 
         int slots = speed switch { FixAllSpeed.Slow => 5, FixAllSpeed.VerySlow => 15, _ => 1 };
-        var dp = new DpSearch(samples, thumbnail, slots, speed != FixAllSpeed.Fast, perRow, positions, streamLength, offMin,
-            offMax, unit, Checkpoint, progress);
-        var placed = dp.Run(out _);
+        var dp = new DpSearch(samples, thumbnail, gapAt, slots, perRow, positions, streamLength,
+            offMin, offMax, unit, Checkpoint, progress);
+        if (PerfLog.Enabled)
+            dp.KeepRowCosts();
+        var placed = dp.Run(out double searchCost);
         Checkpoint();
-        placed = dp.DropRepeatedPatterns(placed);
+        if (PerfLog.Enabled && LogLayout(dp, placed, searchCost, unit) is { } cheaper)
+        {
+            // Diagnostics: search again, following the cheaper layout to see where its path is dropped.
+            PerfLog.Line("DP trace: searching again, following the cheaper layout");
+            var traced = new DpSearch(samples, thumbnail, gapAt, slots, perRow, positions,
+                streamLength, offMin, offMax, unit, Checkpoint, progress);
+            traced.Trace(cheaper, PerfLog.Line);
+            traced.Run(out _);
+            Checkpoint();
+        }
+
         double cost = dp.LayoutCost(placed, perRow, positions);
         var edits = PlanEdits(placed, dp.First, streamLength);
         List<int> starts = colourStarts ? FindColourStarts(samples, placed, perRow) : [];
@@ -193,21 +252,92 @@ public sealed partial class JpegDocument
     }
 
     /// <summary>
+    /// Performance log (diagnostics; the plan is not changed): the search's own cost of its path against
+    /// <see cref="DpSearch.LayoutCost"/> of the same layout (they should agree); whether moving a band between tall runs
+    /// of blanks would give a cheaper layout and, if so, where the search lost that layout's path; and every run of at
+    /// least half a row of blanks with the stream MCU after it.
+    /// </summary>
+    /// <returns>The cheaper layout, if moving bands found one.</returns>
+    private int[]? LogLayout(DpSearch dp, int[] placed, double searchCost, float unit)
+    {
+        double layoutCost = dp.LayoutCost(placed, dp.First, placed.Length);
+        PerfLog.Line($"DP: path cost {searchCost / unit:0.0} units in the search, {layoutCost / unit:0.0} as a layout");
+        var other = dp.CheaperBandShifts(placed, PerfLog.Line);
+        if (!other.AsSpan().SequenceEqual(placed))
+        {
+            double otherCost = dp.LayoutCost(other, dp.First, other.Length);
+            PerfLog.Line($"DP check: that layout costs {otherCost / unit:0.0} units; following it through the search:");
+            dp.CompareWithSearch(other, PerfLog.Line);
+            LogBlankRuns(dp, other, "DP check:");
+        }
+
+        LogBlankRuns(dp, placed, "DP:");
+        return other.AsSpan().SequenceEqual(placed) ? null : other;
+    }
+
+    private void LogBlankRuns(DpSearch dp, int[] placed, string prefix)
+    {
+        int perRow = Frame.McusPerRow;
+        for (int x = dp.First; x < placed.Length;)
+        {
+            if (placed[x] >= 0)
+            {
+                x++;
+                continue;
+            }
+
+            int start = x, gapBlanks = 0;
+            for (; x < placed.Length && placed[x] < 0; x++)
+            {
+                if (placed[x] == GapBlank)
+                    gapBlanks++;
+            }
+
+            if (x - start < perRow / 2)
+                continue;
+            string after = x < placed.Length
+                ? $"stream MCU {placed[x]} at row {x / perRow} column {x % perRow} (y − x {placed[x] - x})"
+                : "the end";
+            PerfLog.Line($"{prefix} {x - start} blanks ({gapBlanks} at a gap) from row {start / perRow} column " +
+                         $"{start % perRow}, then {after}");
+        }
+    }
+
+    /// <summary>
+    /// How many blanks are cheap at a data gap whose loss is estimated at <paramref name="mcus"/> MCUs, counted over all
+    /// the runs of blanks a path puts there (placing an MCU between runs doesn't start the count again):
+    /// 1½ times the estimate plus <see cref="DpGapExtra"/> (the bytes per MCU vary along a picture), but never as much as
+    /// half a row more than the estimate. Cheap blanks beyond that would let the search insert a whole extra row there
+    /// and push a row of real MCUs out at the bottom of the picture, which costs nothing, instead of placing them.
+    /// </summary>
+    private static int GapBlankLimit(int mcus, int perRow) =>
+        Math.Max(1, Math.Min(mcus * 3 / 2 + DpGapExtra, mcus + perRow / 2));
+
+    /// <summary>
     /// The range of y − x the search covers: <see cref="DpRowsBack"/> rows back to <see cref="DpRowsAhead"/> rows ahead,
     /// but at least <see cref="DpMinBack"/> and <see cref="DpMinAhead"/> MCUs, so a narrow picture can still lose a big
-    /// burst of garbage. Very large pictures get a narrower range, in the same proportion, to stay within
-    /// <see cref="DpMaxStates"/>.
+    /// burst of garbage, and back at least <paramref name="gapBack"/> MCUs (data gaps, see the class remarks). Very large
+    /// pictures get a narrower range, in the same proportion, to stay within <see cref="DpMaxStates"/>.
     /// </summary>
-    private (int Min, int Max) DpOffsetRange()
+    private (int Min, int Max) DpOffsetRange(int gapBack = 0)
     {
         int perRow = Frame.McusPerRow;
         int positions = Frame.McuCount;
-        int offMin = -Math.Max(DpRowsBack * perRow, DpMinBack);
+        int offMin = -Math.Max(Math.Max(DpRowsBack * perRow, DpMinBack), gapBack);
         int offMax = Math.Max(DpRowsAhead * perRow, DpMinAhead);
         if ((long)(positions + 1) * (offMax - offMin + 1) > DpMaxStates)
         {
             int size = (int)(DpMaxStates / (positions + 1));
-            offMin = -size * DpRowsBack / (DpRowsBack + DpRowsAhead);
+            if (gapBack > 0)
+            {
+                int back = -offMin, ahead = offMax;
+                offMin = (int)(-(long)size * back / (back + ahead));
+            }
+            else
+            {
+                offMin = -size * DpRowsBack / (DpRowsBack + DpRowsAhead);
+            }
+
             offMax = offMin + size - 1;
         }
 
@@ -336,6 +466,58 @@ public sealed partial class JpegDocument
     /// Turns the stream index placed at every position (−1 for a blank) into edits, in order. Blanks after the last
     /// placed MCU and stream MCUs after it are left out. Positions before <paramref name="first"/> are as decoded.
     /// </summary>
+    /// <summary>
+    /// Data gaps in the stream (see the class remarks): per stretch of lost data (runs that follow each other directly
+    /// count as one), the stream index of the first MCU decoded from after it and the estimated number of MCUs lost
+    /// there. Empty for pictures with restart markers, whose decode already puts the data after a gap in place.
+    /// </summary>
+    private List<(int Index, int Mcus)> FindDataGaps(int streamLength)
+    {
+        var gaps = new List<(int Index, int Mcus)>();
+        var entropy = File.Entropy;
+        if (entropy.RestartMarkers.Count > 0)
+            return gaps;
+        int perRow = Frame.McusPerRow;
+        var runs = entropy.FillRuns
+            .GroupBy(r => r.ByteIndex)
+            .Select(g => (ByteIndex: g.Key, Length: g.Sum(r => r.Length)))
+            .Take(DpGapMaxRuns);
+        foreach (var run in runs)
+        {
+            long bit = (long)run.ByteIndex * 8;
+            int index = -1;
+            for (int y = 0; y < streamLength; y++)
+            {
+                var entry = _mcus[y];
+                if (!entry.IsInserted && entry.BitOffset >= bit)
+                {
+                    index = y;
+                    break;
+                }
+            }
+
+            if (index < 0)
+                continue;
+            long bits = 0;
+            int count = 0;
+            for (int y = Math.Max(0, index - perRow); y < Math.Min(streamLength, index + perRow); y++)
+            {
+                var entry = _mcus[y];
+                if (entry.IsInserted || entry.Status == McuStatus.Corrupt || entry.BitLength <= 0)
+                    continue;
+                bits += entry.BitLength;
+                count++;
+            }
+
+            if (count == 0)
+                continue;
+            double bytesPerMcu = Math.Max(1.0, bits / 8.0 / count);
+            gaps.Add((index, (int)Math.Ceiling(run.Length / bytesPerMcu)));
+        }
+
+        return gaps;
+    }
+
     private static List<DpStep> PlanEdits(int[] placed, int first, int streamLength)
     {
         var edits = new List<DpStep>();
@@ -639,20 +821,6 @@ public sealed partial class JpegDocument
         public float NeighbourDifference(int right, int left, Span<float> offsets) =>
             HorizontalSeam(right, left, offsets) + DpRowStartColourShare * Size(offsets);
 
-        /// <summary>Median <see cref="NeighbourDifference"/> of stream neighbours (about 20 000 samples).</summary>
-        public float MedianNeighbourDifference()
-        {
-            Span<float> offsets = stackalloc float[Weights.Length];
-            var differences = new List<float>();
-            int step = Math.Max(1, Count / 20_000);
-            for (int y = 1; y < Count; y += step)
-                differences.Add(NeighbourDifference(y, y - 1, offsets));
-            if (differences.Count == 0)
-                return 1f;
-            differences.Sort();
-            return differences[differences.Count / 2];
-        }
-
         /// <summary>Median vertical seam of the stream as it is (every 7th MCU against the one a row earlier).</summary>
         public float MedianSeam(int perRow)
         {
@@ -669,7 +837,7 @@ public sealed partial class JpegDocument
 
     /// <summary>
     /// One column of DP states (all y − x for one x), for each of the three layers. Each state k holds up to
-    /// <see cref="Slots"/> paths with different numbers of removed MCUs, cheapest first, at the indices
+    /// <see cref="Slots"/> paths with different numbers of removed MCUs or settledness, cheapest first, at the indices
     /// k · Slots .. k · Slots + Slots − 1; unused ones cost <see cref="NoPath"/> and come last.
     /// </summary>
     private sealed class DpColumn
@@ -687,6 +855,9 @@ public sealed partial class JpegDocument
                 Removed[l] = new int[paths];
                 Offsets[l] = new float[paths * components];
                 HasOffsets[l] = new bool[paths];
+                Settled[l] = new bool[paths];
+                PendingOffset[l] = new int[paths];
+                PendingGap[l] = new int[paths];
             }
         }
 
@@ -710,6 +881,21 @@ public sealed partial class JpegDocument
 
         public bool[][] HasOffsets { get; } = new bool[3][];
 
+        /// <summary>The path's last edit is at least a row back (see the class remarks).</summary>
+        public bool[][] Settled { get; } = new bool[3][];
+
+        /// <summary>
+        /// An edit at this column whose record is not made yet (<see cref="NoPending"/>: none): its y − x after the
+        /// edit. Records are made only for the paths that survive the column (see <see cref="DpSearch.Steps"/>), since
+        /// most removals and inserts are dropped again at once; <see cref="Node"/> is then the record before it.
+        /// </summary>
+        public int[][] PendingOffset { get; } = new int[3][];
+
+        /// <summary>For a pending edit: −1 a removal, 0 an insert, else an insert at that data gap (its id).</summary>
+        public int[][] PendingGap { get; } = new int[3][];
+
+        public const int NoPending = int.MinValue;
+
         public void Clear()
         {
             for (int l = 0; l < 3; l++)
@@ -727,34 +913,55 @@ public sealed partial class JpegDocument
                 Removed[l].CopyTo(to.Removed[l], 0);
                 Offsets[l].CopyTo(to.Offsets[l], 0);
                 HasOffsets[l].CopyTo(to.HasOffsets[l], 0);
+                Settled[l].CopyTo(to.Settled[l], 0);
+                PendingOffset[l].CopyTo(to.PendingOffset[l], 0);
+                PendingGap[l].CopyTo(to.PendingGap[l], 0);
             }
         }
 
         /// <summary>
         /// Makes room for a path costing <paramref name="cost"/> with <paramref name="removed"/> removed MCUs in state
         /// <paramref name="k"/> of <paramref name="layer"/>, if it is among the cheapest with different numbers of
-        /// removed MCUs (a dearer path with the same number is dropped). Returns its index with cost and number set, or
-        /// −1; the caller fills in the rest.
+        /// removed MCUs or different settledness (a dearer path with the same number and settledness is dropped). When
+        /// the state is full, the dearest path gives way, except that an unsettled path never pushes out the state's
+        /// only settled one (see the class remarks). Returns its index with cost, number and settledness set, or −1;
+        /// the caller fills in the rest. Paths stay sorted by cost.
         /// </summary>
-        public int Admit(int layer, int k, float cost, int removed)
+        public int Admit(int layer, int k, float cost, int removed, bool settled)
         {
             var costs = Cost[layer];
             var counts = Removed[layer];
+            var flags = Settled[layer];
             int start = k * Slots, end = start + Slots;
             for (int i = start; i < end && costs[i] < NoPath; i++)
             {
-                if (counts[i] != removed)
+                if (counts[i] != removed || flags[i] != settled)
                     continue;
                 if (cost >= costs[i])
                     return -1;
-                for (int j = i; j < end - 1; j++)
-                    Move(layer, j + 1, j);
-                costs[end - 1] = NoPath;
+                Drop(layer, i, end);
                 break;
             }
 
-            if (cost >= costs[end - 1])
+            int victim = end - 1;
+            if (!settled && costs[victim] < NoPath && flags[victim])
+            {
+                int others = 0;
+                for (int i = start; i < victim; i++)
+                {
+                    if (flags[i])
+                        others++;
+                }
+
+                if (others == 0)
+                    victim--;
+            }
+
+            if (victim < start || cost >= costs[victim])
                 return -1;
+            if (costs[victim] < NoPath)
+                Drop(layer, victim, end);
+
             int at = end - 1;
             while (at > start && costs[at - 1] > cost)
             {
@@ -764,7 +971,16 @@ public sealed partial class JpegDocument
 
             costs[at] = cost;
             counts[at] = removed;
+            flags[at] = settled;
             return at;
+        }
+
+        /// <summary>Removes the path at <paramref name="i"/>, moving the dearer ones up.</summary>
+        private void Drop(int layer, int i, int end)
+        {
+            for (int j = i; j < end - 1; j++)
+                Move(layer, j + 1, j);
+            Cost[layer][end - 1] = NoPath;
         }
 
         private void Move(int layer, int from, int to)
@@ -774,13 +990,17 @@ public sealed partial class JpegDocument
             LastPlaced[layer][to] = LastPlaced[layer][from];
             Removed[layer][to] = Removed[layer][from];
             HasOffsets[layer][to] = HasOffsets[layer][from];
+            Settled[layer][to] = Settled[layer][from];
+            PendingOffset[layer][to] = PendingOffset[layer][from];
+            PendingGap[layer][to] = PendingGap[layer][from];
             Array.Copy(Offsets[layer], from * Components, Offsets[layer], to * Components, Components);
         }
     }
 
     private struct DpNode
     {
-        public int Position;
+        public int Position; // of the edit; for a run of inserts, of its last insert
+        public int Count;    // inserts in the run (consecutive positions up to Position); 0 for a removal
         public int Offset;   // y − x after this edit
         public int Parent;
 
@@ -792,6 +1012,9 @@ public sealed partial class JpegDocument
 
         public int Depth;    // records before this one on the path
         public bool Insert;
+        public bool Gap;      // a cheap insert at a data gap
+        public int GapId;     // the data gap of the last cheap insert on the path up to here (0: none)
+        public int GapCount;  // cheap inserts at that gap on the path up to here
     }
 
     /// <summary>
@@ -873,11 +1096,13 @@ public sealed partial class JpegDocument
             var expected = reference.Expected;
             var inside = reference.Inside;
             int rows = Math.Max(1, (int)Math.Ceiling(1 / (reference.Scale * document.Frame.McuHeight)));
+            int columns = (int)Math.Floor(1 / (reference.Scale * document.Frame.McuWidth) + 0.5);
             var worse = new float[(long)runs * size];
-            Parallel.For(0, runs, () => (Values: new float[longest], Fit: new float[size], Offset: new float[n]),
+            Parallel.For(0, runs,
+                () => (Values: new float[longest], Fit: new float[size], Offset: new float[n], Near: new float[size]),
                 (r, _, scratch) =>
             {
-                var (values, fit, offset) = scratch;
+                var (values, fit, offset, near) = scratch;
                 int first = starts[r], end = starts[r + 1], length = end - first;
                 for (int k = 0; k < size; k++)
                 {
@@ -914,18 +1139,33 @@ public sealed partial class JpegDocument
                     fit[k] = sum / length;
                 }
 
+                // Best over the columns to either side first, then over the rows above and below that.
+                for (int k = 0; k < size; k++)
+                {
+                    float f = fit[k];
+                    for (int column = 1; column <= columns; column++)
+                    {
+                        if (k - column >= 0)
+                            f = Math.Min(f, fit[k - column]);
+                        if (k + column < size)
+                            f = Math.Min(f, fit[k + column]);
+                    }
+
+                    near[k] = f;
+                }
+
                 long at = (long)r * size;
                 float best = float.MaxValue;
                 for (int k = 0; k < size; k++)
                 {
-                    float f = fit[k];
+                    float f = near[k];
                     for (int row = 1; row <= rows; row++)
                     {
                         int step = row * perRow;
                         if (k - step >= 0)
-                            f = Math.Min(f, fit[k - step]);
+                            f = Math.Min(f, near[k - step]);
                         if (k + step < size)
-                            f = Math.Min(f, fit[k + step]);
+                            f = Math.Min(f, near[k + step]);
                     }
 
                     worse[at + k] = f;
@@ -955,31 +1195,59 @@ public sealed partial class JpegDocument
         public float Blank(int x) => x < _reference.Inside.Length && _reference.Inside[x] ? DpThumbWeight * DpThumbBlank : 0;
     }
 
+    /// <param name="gapAt">
+    /// Per stream index (up to the stream length): if Limit is not 0, blanks inserted before that MCU fill data gap Id,
+    /// and up to Limit of them at that gap on a path are cheap (<see cref="GapBlankLimit"/>).
+    /// </param>
     private sealed class DpSearch(
-        DpSamples samples, DpThumbnail? thumbnail, int slotCount, bool backtrack, int perRow, int positions,
+        DpSamples samples, DpThumbnail? thumbnail, (int Limit, int Id)[]? gapAt, int slotCount, int perRow, int positions,
         int streamLength, int offMin, int offMax, float unit, Action checkpoint, Action<int, int>? progress)
     {
         private readonly int _size = offMax - offMin + 1;
 
-        /// <summary>First position the search may change: the second row, or the first one with a preview.</summary>
-        public int First { get; } = thumbnail == null ? perRow : 0;
+        /// <summary>First position the search may change (the start: the first row can be edited too).</summary>
+        public int First { get; } = 0;
         private readonly int _components = samples.Weights.Length;
         private readonly float _cap = DpCap * unit;
         private readonly float _rowStartThreshold = DpRowStartThreshold * unit;
         private readonly float _open = DpOpen * unit;
         private readonly float _removeEach = DpRemoveEach * unit;
+        private readonly float _gapBlank = DpGapBlank * unit;
+        private readonly float _gapBelow = DpGapBelow * unit;
         private DpNode[] _nodes = new DpNode[1 << 16];
+        private int[] _compactMap = [];
+        private int _compactAt;          // compact when there are this many records (twice what the last one kept)
         private int _nodeCount;
 
         // Place costs of the column being worked on, per layer and state.
+        private int _finishedNode = -1;   // last edit record of the cheapest path that ran out of stream (see Run)
+        private float[][]? _rowCosts;     // diagnostics: cheapest cost per state at every row start (see RecordRowCosts)
+        private long _tInserts;           // performance log: time spent on inserts in Steps
+        private int[]? _traceLayout;      // diagnostics: a layout followed through the search (see Trace)
+        private double[]? _tracePrefix;
+        private Action<string>? _traceLog;
+        private int _traceScan, _traceY, _traceLines;
+        private double _traceLogged = double.NaN;
         private float[][] _placeCost = [];
         private float[][] _placeOffsets = [];
         private bool[][] _placeHasOffsets = [];
 
-        private int NewNode(int position, int offset, int parent, bool insert)
+        /// <param name="gapId">For a cheap insert at a data gap, the gap's id; 0 otherwise.</param>
+        private int NewNode(int position, int offset, int parent, bool insert, int gapId = 0)
         {
             if (_nodeCount == _nodes.Length)
                 Array.Resize(ref _nodes, _nodes.Length * 2);
+
+            // An insert right after an insert of the same kind extends that run: one record for the whole run, so a
+            // band of blanks doesn't cost a record per blank (the old run's record may still be used by other paths).
+            int previous = parent, count = insert ? 1 : 0;
+            if (insert && parent >= 0 && _nodes[parent].Insert && _nodes[parent].Position == position - 1 &&
+                _nodes[parent].Gap == (gapId != 0))
+            {
+                count = _nodes[parent].Count + 1;
+                parent = _nodes[parent].Parent;
+            }
+
             int jump = parent, depth = 0;
             if (parent >= 0)
             {
@@ -989,33 +1257,53 @@ public sealed partial class JpegDocument
                     jump = j2;
             }
 
+            // The count of cheap blanks at a gap carries along the path through other edits.
+            int countId = previous >= 0 ? _nodes[previous].GapId : 0;
+            int gapCount = previous >= 0 ? _nodes[previous].GapCount : 0;
+            if (gapId != 0)
+            {
+                if (countId != gapId)
+                    (countId, gapCount) = (gapId, 0);
+                gapCount++;
+            }
+
             _nodes[_nodeCount] = new DpNode
             {
-                Position = position, Offset = offset, Parent = parent, Jump = jump, Depth = depth, Insert = insert,
+                Position = position, Count = count, Offset = offset, Parent = parent, Jump = jump, Depth = depth,
+                Insert = insert, Gap = gapId != 0, GapId = countId, GapCount = gapCount,
             };
             return _nodeCount++;
         }
 
-        /// <summary>Stream index of the MCU at position <paramref name="q"/> on the path ending in record <paramref name="node"/>, −1 for a blank.</summary>
+        /// <summary>
+        /// Stream index of the MCU at position <paramref name="q"/> on the path ending in record <paramref name="node"/>,
+        /// −1 for a blank, <see cref="GapBlank"/> for a blank at a data gap.
+        /// </summary>
         private int Lookup(int node, int q)
         {
-            while (node >= 0 && _nodes[node].Position > q)
+            while (node >= 0 && Start(node) > q)
             {
                 int jump = _nodes[node].Jump;
-                node = jump >= 0 && _nodes[jump].Position > q ? jump : _nodes[node].Parent;
+                node = jump >= 0 && Start(jump) > q ? jump : _nodes[node].Parent;
             }
 
             if (node < 0)
                 return q;
-            if (_nodes[node].Insert && _nodes[node].Position == q)
-                return -1;
+            if (_nodes[node].Insert && q <= _nodes[node].Position)
+                return _nodes[node].Gap ? GapBlank : -1;
             return q + _nodes[node].Offset;
         }
 
-        /// <summary>Returns the stream index at every position (−1 for a blank); positions before <see cref="First"/> are unchanged.</summary>
+        /// <summary>First position of record <paramref name="node"/> (of a run of inserts, its first insert).</summary>
+        private int Start(int node) => _nodes[node].Position - Math.Max(0, _nodes[node].Count - 1);
+
+        /// <summary>
+        /// Returns the stream index at every position (−1 for a blank, <see cref="GapBlank"/> for a blank at a data gap);
+        /// positions before <see cref="First"/> are unchanged.
+        /// </summary>
         public int[] Run(out double cost)
         {
-            int size = _size, slots = slotCount;
+            int size = _size, slots = slotCount + 1;   // one more: see the class remarks on settled paths
             var cur = new DpColumn(size, slots, _components);
             var next = new DpColumn(size, slots, _components);
             cur.Clear();
@@ -1038,78 +1326,97 @@ public sealed partial class JpegDocument
             cur.HasOffsets[LayerPlaced][start] = false;
 
             int rows = (positions + perRow - 1) / perRow;
-            // States at the last few row starts, to go back to (see the class remarks).
-            var saved = new DpColumn[DpBacktrackRows + 1];
-            var savedAt = new int[saved.Length];
-            for (int i = 0; i < saved.Length; i++)
-            {
-                saved[i] = new DpColumn(size, slots, _components);
-                saved[i].Clear();
-                savedAt[i] = -1;
-            }
+            // Paths that ran out of stream before the last position (see the class remarks): the cheapest one so far
+            // (its cost, where it ended, its last edit record). trailing[x]: the blanks from x to the end.
+            var trailing = new float[positions + 1];
+            for (int x = positions - 1; x >= 0; x--)
+                trailing[x] = trailing[x + 1] + _cap + (thumbnail?.Blank(x) ?? 0);
+            float finishedCost = NoPath;
+            int finishedAt = -1;
+            _finishedNode = -1;
 
-            float jumpMin = DpBacktrackJump * samples.MedianNeighbourDifference();
-            int backtracks = 0, lastBonus = -1, bonusAt = -1, bonusNext = -1;
+            // Performance log: time per part of a column, and how many states and paths are alive at row starts.
+            long tRemovals = 0, tPlaceCosts = 0, tSteps = 0, tCompact = 0, liveStates = 0, livePaths = 0;
+            int rowsCounted = 0, maxStates = 0;
+            _tInserts = 0;
             for (int x = First; x <= positions; x++)
             {
                 if (x % perRow == 0 && x < positions)
                 {
-                    int from = x - DpBacktrackRows * perRow;
-                    int slot = from / perRow % saved.Length;
-                    int edge = backtrack && from >= perRow && from >= lastBonus + DpBacktrackRows * perRow &&
-                               backtracks < DpBacktrackMax && savedAt[slot] == from
-                        ? FindMisalignment(cur, from, x, jumpMin)
-                        : -1;
-                    if (edge >= 0)
+                    RecordRowCosts(cur, x);
+                    if (PerfLog.Enabled)
                     {
-                        saved[slot].CopyTo(cur);
-                        backtracks++;
-                        lastBonus = bonusAt = from;
-                        bonusNext = edge;
-                        x = from;
+                        var (states, paths) = CountLive(cur);
+                        liveStates += states;
+                        livePaths += paths;
+                        maxStates = Math.Max(maxStates, states);
+                        rowsCounted++;
                     }
-
-                    slot = x / perRow % saved.Length;
-                    cur.CopyTo(saved[slot]);
-                    savedAt[slot] = x;
                 }
 
+                if (_traceLayout != null && x < positions)
+                    TraceAt(cur, x);
+                long t0 = Stopwatch.GetTimestamp();
                 Removals(cur, x);
-                if (x == bonusAt)
-                {
-                    float bonus = DpBacktrackBonus * unit;
-                    for (int k = 0; k < size; k++)
-                    {
-                        int y = x + k + offMin;
-                        if (((y - bonusNext) % perRow + perRow) % perRow != 0)
-                            continue;
-                        for (int l = 0; l < 3; l++)
-                        {
-                            for (int i = k * slots; i < (k + 1) * slots; i++)
-                            {
-                                if (cur.Cost[l][i] < NoPath)
-                                    cur.Cost[l][i] -= bonus;
-                            }
-                        }
-                    }
-
-                    bonusAt = -1;
-                }
-
+                tRemovals += Stopwatch.GetTimestamp() - t0;
                 if (x == positions)
                     break;
 
+                // Paths whose stream has run out: they end here, with blanks up to the last position.
+                int kEnd = streamLength - x - offMin;
+                if (kEnd >= 0 && kEnd < size)
+                {
+                    for (int l = 0; l < 3; l++)
+                    {
+                        for (int i = kEnd * slots; i < (kEnd + 1) * slots; i++)
+                        {
+                            float c = cur.Cost[l][i];
+                            if (c >= NoPath)
+                                break;
+                            c += trailing[x] + (l == LayerInserted ? 0 : _open - _cap);
+                            if (c >= finishedCost)
+                                continue;
+                            finishedCost = c;
+                            finishedAt = x;
+                            _finishedNode = cur.Node[l][i];
+                        }
+                    }
+                }
+
+                long t1 = Stopwatch.GetTimestamp();
                 PlaceCosts(cur, x);
+                long t2 = Stopwatch.GetTimestamp();
                 next.Clear();
                 Steps(cur, next, x);
+                long t3 = Stopwatch.GetTimestamp();
+                tPlaceCosts += t2 - t1;
+                tSteps += t3 - t2;
                 (cur, next) = (next, cur);
 
                 if ((x + 1) % perRow == 0)
                 {
-                    Compact([cur, .. saved]);
+                    long t4 = Stopwatch.GetTimestamp();
+                    if (_nodeCount >= _compactAt)
+                    {
+                        Compact([cur]);
+                        _compactAt = Math.Max(1 << 20, 2 * _nodeCount);
+                    }
+                    tCompact += Stopwatch.GetTimestamp() - t4;
                     checkpoint();
                     progress?.Invoke((x + 1) / perRow, rows);
                 }
+            }
+
+            if (PerfLog.Enabled)
+            {
+                PerfLog.Add("DP search: removals", Stopwatch.GetElapsedTime(0, tRemovals));
+                PerfLog.Add("DP search: place costs", Stopwatch.GetElapsedTime(0, tPlaceCosts));
+                PerfLog.Add("DP search: inserts", Stopwatch.GetElapsedTime(0, _tInserts));
+                PerfLog.Add("DP search: placements", Stopwatch.GetElapsedTime(0, tSteps - _tInserts));
+                PerfLog.Add("DP search: compact", Stopwatch.GetElapsedTime(0, tCompact));
+                PerfLog.Line($"DP search: {size} states × {slots} slots × 3 layers per column; at row starts on average " +
+                             $"{liveStates / Math.Max(1, rowsCounted)} states alive (most {maxStates}), " +
+                             $"{livePaths / Math.Max(1, rowsCounted)} paths; {_nodeCount} edit records after the last compaction");
             }
 
             int bestNode = -1, bestLayer = -1;
@@ -1127,77 +1434,21 @@ public sealed partial class JpegDocument
                 }
             }
 
-            cost = best;
             var placed = new int[positions];
             for (int i = 0; i < First; i++)
                 placed[i] = i;
+            if (finishedAt >= 0 && finishedCost < best)
+            {
+                cost = finishedCost;
+                for (int i = First; i < positions; i++)
+                    placed[i] = i < finishedAt ? Lookup(_finishedNode, i) : -1;
+                return placed;
+            }
+
+            cost = best;
             for (int i = First; i < positions; i++)
                 placed[i] = bestLayer < 0 ? (i < streamLength ? i : -1) : Lookup(bestNode, i);
             return placed;
-        }
-
-        /// <summary>
-        /// Checks the best path of column <paramref name="x"/> (a row start) over the rows <paramref name="from"/>..x − 1
-        /// for rows shifted against the picture's edges (see the class remarks). Returns the stream index of the MCU after
-        /// the jump that is taken as the edge, or −1 if the rows look lined up.
-        /// </summary>
-        private int FindMisalignment(DpColumn col, int from, int x, float jumpMin)
-        {
-            int node = -1;
-            float best = NoPath;
-            for (int l = LayerPlaced; l <= LayerInserted; l++)
-            {
-                for (int i = 0; i < col.Cost[l].Length; i++)
-                {
-                    if (col.Cost[l][i] < best)
-                    {
-                        best = col.Cost[l][i];
-                        node = col.Node[l][i];
-                    }
-                }
-            }
-
-            if (best >= NoPath)
-                return -1;
-
-            // The path from the MCU before the first row on; differences[r * W + c]: column c of row r against its
-            // left neighbour (column 0: against the end of the row above).
-            int count = x - from;
-            var path = new int[count + 1];
-            for (int i = 0; i <= count; i++)
-                path[i] = Lookup(node, from - 1 + i);
-            var differences = new float[count];
-            Span<float> offsets = stackalloc float[_components];
-            for (int i = 0; i < count; i++)
-            {
-                int left = path[i], right = path[i + 1];
-                if (left >= 0 && right >= 0 && right < streamLength)
-                    differences[i] = samples.NeighbourDifference(right, left, offsets);
-                else if (i % perRow == 0)
-                    return -1;   // a blank at a row start: no edge to judge
-            }
-
-            for (int r = 0; r < DpBacktrackRows; r++)
-            {
-                if (differences[r * perRow] >= _rowStartThreshold)
-                    return -1;
-            }
-
-            int column = -1;
-            float jump = 0;
-            for (int c = 1; c < perRow; c++)
-            {
-                float smallest = NoPath;
-                for (int r = 0; r < DpBacktrackRows; r++)
-                    smallest = Math.Min(smallest, differences[r * perRow + c]);
-                if (smallest > jump)
-                {
-                    jump = smallest;
-                    column = c;
-                }
-            }
-
-            return column > 0 && jump >= jumpMin ? path[column + 1] : -1;
         }
 
         /// <summary>Runs of removals within column <paramref name="x"/> (free at the end, after the last position).</summary>
@@ -1218,12 +1469,14 @@ public sealed partial class JpegDocument
                         float c = col.Cost[source][i];
                         if (c >= NoPath)
                             break;
-                        int at = col.Admit(LayerRemoved, k, c + step, col.Removed[source][i] + 1);
+                        int at = col.Admit(LayerRemoved, k, c + step, col.Removed[source][i] + 1, false);
                         if (at < 0)
                             continue;
-                        // Removals at the same position: only the last one matters for lookups.
-                        int parent = source == LayerPlaced ? col.Node[source][i] : _nodes[col.Node[source][i]].Parent;
-                        col.Node[LayerRemoved][at] = NewNode(x, k + offMin, parent, false);
+                        // Removals at the same position: only the last one matters for lookups. A removed path's
+                        // node is still the record before its removals (pending, see DpColumn.PendingOffset).
+                        col.Node[LayerRemoved][at] = col.Node[source][i];
+                        col.PendingOffset[LayerRemoved][at] = k + offMin;
+                        col.PendingGap[LayerRemoved][at] = -1;
                         col.LastPlaced[LayerRemoved][at] = col.LastPlaced[source][i];
                         col.HasOffsets[LayerRemoved][at] = col.HasOffsets[source][i];
                         Array.Copy(col.Offsets[source], i * _components, col.Offsets[LayerRemoved], at * _components,
@@ -1261,10 +1514,10 @@ public sealed partial class JpegDocument
 
                             if (x < perRow)
                             {
-                                // First row (only with a preview): nothing above; the left seam and the preview decide.
+                                // First row: nothing above; the left seam and the preview, if any, decide.
                                 int before = col.LastPlaced[l][i];
                                 float firstRow = x > 0 && before >= 0
-                                    ? DpLeftSeamWeight * samples.HorizontalSeam(y, before, leftOffsets)
+                                    ? DpLeftSeamWeight * samples.NeighbourDifference(y, before, leftOffsets)
                                     : 0;
                                 _placeCost[l][i] = Math.Min(firstRow, _cap) + thumb;
                                 _placeHasOffsets[l][i] = false;
@@ -1276,7 +1529,7 @@ public sealed partial class JpegDocument
                             var lastOffsets = col.Offsets[l].AsSpan(i * _components, _components);
                             if (above < 0)
                             {
-                                _placeCost[l][i] = _cap + thumb;
+                                _placeCost[l][i] = (above == GapBlank ? _gapBelow : _cap) + thumb;
                                 _placeHasOffsets[l][i] = col.HasOffsets[l][i];
                                 lastOffsets.CopyTo(placeOffsets);
                                 continue;
@@ -1301,7 +1554,7 @@ public sealed partial class JpegDocument
                             bool rowStart = x % perRow == 0;
                             if (leftIndex >= 0 && leftIndex != previousLeft)
                             {
-                                left = samples.HorizontalSeam(y, leftIndex, leftOffsets);
+                                left = samples.NeighbourDifference(y, leftIndex, leftOffsets);
                                 previousLeft = leftIndex;
                             }
 
@@ -1310,9 +1563,8 @@ public sealed partial class JpegDocument
                             c1 = Math.Min(c1, _cap);
                             if (rowStart && leftIndex >= 0)
                             {
-                                float difference = left + DpRowStartColourShare * samples.Size(leftOffsets);
-                                if (difference < _rowStartThreshold)
-                                    c1 += DpRowStartWeight * (_rowStartThreshold - difference);
+                                if (left < _rowStartThreshold)
+                                    c1 += DpRowStartWeight * (_rowStartThreshold - left);
                             }
 
                             _placeCost[l][i] = c1 + thumb;
@@ -1329,31 +1581,45 @@ public sealed partial class JpegDocument
         {
             int slots = col.Slots;
             float blank = thumbnail?.Blank(x) ?? 0;
-            // Inserts make edit records, so they are done one state at a time.
-            for (int k = 1; k < _size; k++)
+            long tStart = Stopwatch.GetTimestamp();
+            // Inserts: state k goes to k − 1 only, so the states can be done in parallel; their records are made
+            // below, for the paths that survive.
+            Parallel.For(0, (_size + 15) / 16, chunk =>
             {
-                int off = k + offMin, y = x + off;
-                if (y < 0 || y > streamLength)
-                    continue;
-                foreach (int source in (ReadOnlySpan<int>)[LayerPlaced, LayerInserted])
+                int to = Math.Min(_size, chunk * 16 + 16);
+                for (int k = Math.Max(1, chunk * 16); k < to; k++)
                 {
-                    float step = (source == LayerPlaced ? _open : _cap) + blank;
-                    for (int i = k * slots; i < (k + 1) * slots; i++)
+                    int off = k + offMin, y = x + off;
+                    if (y < 0 || y > streamLength)
+                        continue;
+                    var (gapLimit, gapId) = gapAt?[y] ?? (0, 0);
+                    foreach (int source in (ReadOnlySpan<int>)[LayerPlaced, LayerInserted])
                     {
-                        float c = col.Cost[source][i];
-                        if (c >= NoPath)
-                            break;
-                        int at = nextCol.Admit(LayerInserted, k - 1, c + step, col.Removed[source][i]);
-                        if (at < 0)
-                            continue;
-                        nextCol.Node[LayerInserted][at] = NewNode(x, off - 1, col.Node[source][i], true);
-                        nextCol.HasOffsets[LayerInserted][at] = false;
-                        nextCol.LastPlaced[LayerInserted][at] = -1;
+                        for (int i = k * slots; i < (k + 1) * slots; i++)
+                        {
+                            float c = col.Cost[source][i];
+                            if (c >= NoPath)
+                                break;
+                            int last = col.Node[source][i];
+                            int used = last >= 0 && _nodes[last].GapId == gapId ? _nodes[last].GapCount : 0;
+                            bool gap = gapLimit > 0 && used < gapLimit;
+                            float step = gap ? _gapBlank : (source == LayerPlaced ? _open : _cap) + blank;
+                            int at = nextCol.Admit(LayerInserted, k - 1, c + step, col.Removed[source][i], false);
+                            if (at < 0)
+                                continue;
+                            nextCol.Node[LayerInserted][at] = last;
+                            nextCol.PendingOffset[LayerInserted][at] = off - 1;
+                            nextCol.PendingGap[LayerInserted][at] = gap ? gapId : 0;
+                            nextCol.HasOffsets[LayerInserted][at] = false;
+                            nextCol.LastPlaced[LayerInserted][at] = -1;
+                        }
                     }
                 }
-            }
+            });
 
-            // Placements stay in their state and make no edit records, so the states can be done in parallel.
+            _tInserts += Stopwatch.GetTimestamp() - tStart;
+
+            // Placements stay in their state, so the states can be done in parallel.
             Parallel.For(0, (_size + 15) / 16, chunk =>
             {
                 int to = Math.Min(_size, chunk * 16 + 16);
@@ -1371,10 +1637,15 @@ public sealed partial class JpegDocument
                             float place = _placeCost[l][i];
                             if (place >= NoPath)
                                 continue;
-                            int at = nextCol.Admit(LayerPlaced, k, col.Cost[l][i] + place, col.Removed[l][i]);
+                            int node = col.Node[l][i];
+                            bool removed = l == LayerRemoved;   // its removals at x are still pending
+                            bool settled = !removed && (node < 0 || _nodes[node].Position <= x + 1 - perRow);
+                            int at = nextCol.Admit(LayerPlaced, k, col.Cost[l][i] + place, col.Removed[l][i], settled);
                             if (at < 0)
                                 continue;
-                            nextCol.Node[LayerPlaced][at] = col.Node[l][i];
+                            nextCol.Node[LayerPlaced][at] = node;
+                            nextCol.PendingOffset[LayerPlaced][at] = removed ? col.PendingOffset[l][i] : DpColumn.NoPending;
+                            nextCol.PendingGap[LayerPlaced][at] = col.PendingGap[l][i];
                             nextCol.HasOffsets[LayerPlaced][at] = _placeHasOffsets[l][i];
                             nextCol.LastPlaced[LayerPlaced][at] = y;
                             Array.Copy(_placeOffsets[l], i * _components, nextCol.Offsets[LayerPlaced],
@@ -1383,14 +1654,31 @@ public sealed partial class JpegDocument
                     }
                 }
             });
+
+            // Records for the edits of the paths that survived this column (in state order, so a record always comes
+            // after its parent).
+            foreach (int l in (ReadOnlySpan<int>)[LayerPlaced, LayerInserted])
+            {
+                var costs = nextCol.Cost[l];
+                var pending = nextCol.PendingOffset[l];
+                for (int i = 0; i < costs.Length; i++)
+                {
+                    if (costs[i] >= NoPath || pending[i] == DpColumn.NoPending)
+                        continue;
+                    int gap = nextCol.PendingGap[l][i];
+                    nextCol.Node[l][i] = NewNode(x, pending[i], nextCol.Node[l][i], gap >= 0, Math.Max(0, gap));
+                    pending[i] = DpColumn.NoPending;
+                }
+            }
         }
 
         /// <summary>
         /// The exact cost of a finished layout (stream index per position, −1 for a blank) over the positions
         /// <paramref name="from"/>..<paramref name="to"/> − 1, with the same terms as the search. The state of the path
         /// (previous MCU, its colour offsets) is rebuilt from the few positions before <paramref name="from"/>.
+        /// <paramref name="prefix"/>, if given, gets the cost so far after every position.
         /// </summary>
-        public double LayoutCost(int[] placed, int from, int to)
+        public double LayoutCost(int[] placed, int from, int to, double[]? prefix = null)
         {
             from = Math.Max(from, First);
             int start = Math.Max(First, from - 4);
@@ -1421,7 +1709,14 @@ public sealed partial class JpegDocument
             {
                 int s = placed[x];
                 float c = 0;
-                if (s < 0)
+                if (s == GapBlank)
+                {
+                    c = _gapBlank;
+                    blanksInRun++;
+                    hasLast = false;
+                    left = -1;
+                }
+                else if (s < 0)
                 {
                     c = blanksInRun == 0 ? _open : _cap;
                     c += thumbnail?.Blank(x) ?? 0;
@@ -1440,15 +1735,15 @@ public sealed partial class JpegDocument
                     float place;
                     if (above == -2)
                     {
-                        // First row (only with a preview): as in the search.
+                        // First row: as in the search.
                         place = x > 0 && left >= 0
-                            ? Math.Min(_cap, DpLeftSeamWeight * samples.HorizontalSeam(s, left, leftOffsets))
+                            ? Math.Min(_cap, DpLeftSeamWeight * samples.NeighbourDifference(s, left, leftOffsets))
                             : 0;
                         hasLast = false;
                     }
                     else if (above < 0)
                     {
-                        place = _cap;
+                        place = above == GapBlank ? _gapBelow : _cap;
                     }
                     else
                     {
@@ -1463,15 +1758,14 @@ public sealed partial class JpegDocument
 
                         place += DpColourWeight * colour;
                         bool rowStart = x % perRow == 0;
-                        float leftSeam = left >= 0 ? samples.HorizontalSeam(s, left, leftOffsets) : 0;
+                        float leftSeam = left >= 0 ? samples.NeighbourDifference(s, left, leftOffsets) : 0;
                         if (!rowStart && left >= 0)
                             place += DpLeftSeamWeight * leftSeam;
                         place = Math.Min(place, _cap);
                         if (rowStart && left >= 0)
                         {
-                            float difference = leftSeam + DpRowStartColourShare * samples.Size(leftOffsets);
-                            if (difference < _rowStartThreshold)
-                                place += DpRowStartWeight * (_rowStartThreshold - difference);
+                            if (leftSeam < _rowStartThreshold)
+                                place += DpRowStartWeight * (_rowStartThreshold - leftSeam);
                         }
 
                         offsets.CopyTo(last);
@@ -1487,110 +1781,396 @@ public sealed partial class JpegDocument
 
                 if (x >= from)
                     total += c;
+                if (prefix != null)
+                    prefix[x] = total;
             }
 
             return total;
         }
 
-        /// <summary>
-        /// Drops edit patterns that a row repeats from the row above (see the class remarks): rows with edits whose
-        /// start is exactly one row after the start of the row above and one row before the start of the row below
-        /// (their edits cancel out within the row). For each run of such rows the layout without their edits (each row
-        /// read straight on from its start) is scored with <see cref="LayoutCost"/> over the run and the row after it;
-        /// the run with the biggest gain is dropped, and this is repeated while anything gains.
-        /// </summary>
-        public int[] DropRepeatedPatterns(int[] placed)
+        // ---- Diagnostics (performance log only; they never change the result) ----
+
+        /// <summary>Performance log: states with at least one path, and paths, in <paramref name="col"/>.</summary>
+        private static (int States, int Paths) CountLive(DpColumn col)
         {
-            int rows = positions / perRow;
-            for (int round = 0; round < DpPatternRounds; round++)
+            int states = 0, paths = 0, slots = col.Slots, size = col.Cost[0].Length / slots;
+            for (int k = 0; k < size; k++)
             {
-                var start = new int[rows];
-                var edited = new bool[rows];
-                for (int r = 0; r < rows; r++)
+                bool any = false;
+                for (int l = 0; l < 3; l++)
                 {
-                    start[r] = -1;
-                    int previous = -1;
-                    for (int x = r * perRow; x < (r + 1) * perRow; x++)
+                    for (int i = k * slots; i < (k + 1) * slots && col.Cost[l][i] < NoPath; i++)
                     {
-                        int s = placed[x];
-                        if (s < 0)
-                        {
-                            edited[r] = true;
-                            continue;
-                        }
-
-                        if (start[r] < 0)
-                            start[r] = s;
-                        else if (s != previous + 1)
-                            edited[r] = true;
-                        previous = s;
+                        any = true;
+                        paths++;
                     }
                 }
 
-                bool InPattern(int r) =>
-                    r >= 1 && r + 1 < rows && edited[r] && start[r] >= 0 && start[r - 1] >= 0 && start[r + 1] >= 0 &&
-                    start[r] - start[r - 1] == perRow && start[r + 1] - start[r] == perRow;
+                if (any)
+                    states++;
+            }
 
-                int[]? best = null;
-                double bestGain = 0;
-                for (int r0 = 1; r0 + 1 < rows; r0++)
+            return (states, paths);
+        }
+
+        /// <summary>From now on, <see cref="Run"/> keeps the cheapest cost of every state at each row start.</summary>
+        public void KeepRowCosts() => _rowCosts = new float[(positions + perRow - 1) / perRow][];
+
+        private void RecordRowCosts(DpColumn cur, int x)
+        {
+            if (_rowCosts == null)
+                return;
+            var row = new float[_size];
+            for (int k = 0; k < _size; k++)
+            {
+                float best = NoPath;
+                for (int l = 0; l < 3; l++)
                 {
-                    if (!InPattern(r0) || InPattern(r0 - 1))
+                    for (int i = k * cur.Slots; i < (k + 1) * cur.Slots; i++)
+                        best = Math.Min(best, cur.Cost[l][i]);
+                }
+
+                row[k] = best;
+            }
+
+            _rowCosts[x / perRow] = row;
+        }
+
+        /// <summary>
+        /// Diagnostics: for every band after a run of at least a row of blanks, the shift within ±1½ rows (the run
+        /// before growing, the run after shrinking; the last band takes in or drops left-over stream) that gives the
+        /// lowest <see cref="LayoutCost"/>, band by band until nothing gains. Only to compare with the search's result
+        /// (<see cref="CompareWithSearch"/>); the plan doesn't use it.
+        /// </summary>
+        public int[] CheaperBandShifts(int[] placed, Action<string> log)
+        {
+            int maxShift = perRow + perRow / 2;
+            for (int round = 0; round < 8; round++)
+            {
+                var runs = TallBlankRuns(placed);
+                bool moved = false;
+                for (int k = 0; k < runs.Count && !moved; k++)
+                {
+                    var (start, end) = runs[k];
+                    bool hasNext = k + 1 < runs.Count;
+                    int nextStart = hasNext ? runs[k + 1].Start : positions;
+                    int nextEnd = hasNext ? runs[k + 1].End : positions;
+                    var band = new List<int>();
+                    for (int x = end; x < nextStart; x++)
+                        band.Add(placed[x]);
+                    if (!hasNext)
+                    {
+                        while (band.Count > 0 && band[^1] < 0)
+                            band.RemoveAt(band.Count - 1);
+                        int last = band.Count > 0 ? band[^1] : -1;
+                        for (int y = last + 1; last >= 0 && y < streamLength; y++)
+                            band.Add(y);
+                    }
+
+                    int first = band.FindIndex(v => v >= 0);
+                    if (first < 0)
                         continue;
-                    int r1 = r0;
-                    while (InPattern(r1 + 1))
-                        r1++;
+                    int bandFirst = band[first];
+                    int nextFirst = hasNext ? FirstPlacedFrom(placed, nextEnd) : -1;
+                    int lo = Math.Max(-maxShift, 1 - (end - start));
+                    int hi = hasNext ? Math.Min(maxShift, nextEnd - nextStart - 1) : maxShift;
+                    if (lo > hi)
+                        continue;
+                    int to = hasNext ? Math.Min(positions, nextEnd + perRow) : positions;
 
-                    var candidate = (int[])placed.Clone();
-                    for (int r = r0; r <= r1; r++)
+                    int[] Candidate(int d)
                     {
-                        for (int c = 0; c < perRow; c++)
-                        {
-                            int s = start[r] + c;
-                            candidate[r * perRow + c] = s < streamLength ? s : -1;
-                        }
+                        var c = (int[])placed.Clone();
+                        FillRun(c, start, end - start + d, bandFirst);
+                        int at = end + d, limit = hasNext ? nextStart + d : positions;
+                        for (int i = 0; at + i < limit; i++)
+                            c[at + i] = i < band.Count ? band[i] : -1;
+                        if (hasNext)
+                            FillRun(c, nextStart + d, nextEnd - nextStart - d, nextFirst);
+                        return c;
                     }
 
-                    int to = Math.Min(positions, (r1 + 2) * perRow);
-                    double gain = LayoutCost(placed, r0 * perRow, to) - LayoutCost(candidate, r0 * perRow, to);
-                    if (gain > bestGain)
+                    checkpoint();
+                    var costs = new double[hi - lo + 1];
+                    Parallel.For(lo, hi + 1, d => costs[d - lo] = LayoutCost(Candidate(d), start, to));
+                    int best = 0;
+                    for (int d = lo; d <= hi; d++)
                     {
-                        bestGain = gain;
-                        best = candidate;
+                        if (costs[d - lo] < costs[best - lo] - 1e-3)
+                            best = d;
                     }
+
+                    if (best == 0)
+                        continue;
+                    log($"DP check: band from row {end / perRow} column {end % perRow} would be cheaper moved by " +
+                        $"{best:+0;-0} MCUs ({(costs[-lo] - costs[best - lo]) / unit:0.0} units)");
+                    placed = Candidate(best);
+                    moved = true;
                 }
 
-                if (best == null)
+                if (!moved)
                     break;
-                placed = best;
             }
 
             return placed;
         }
 
         /// <summary>
-        /// Keeps only the edit records the paths in <paramref name="cols"/> can still reach, each path completely (the
-        /// final layout is read from them).
+        /// Diagnostics: follows <paramref name="layout"/> through the row-start costs kept by <see cref="Run"/>
+        /// (<see cref="KeepRowCosts"/>). At each row start the layout is in one state (x, y); its cost so far
+        /// (<see cref="LayoutCost"/>) is compared with the cheapest cost the search had for that state. Logs the rows
+        /// where the difference changes (by more than 2 units), up to 25 lines: where the search had no path to the
+        /// state, or a path that was dearer (the layout's prefix was lost) or cheaper (another path got there).
+        /// </summary>
+        public void CompareWithSearch(int[] layout, Action<string> log)
+        {
+            if (_rowCosts == null)
+                return;
+            double previous = double.NaN;
+            int lines = 0;
+            int lastPlaced = First - 1, scanned = 0;
+            for (int r = 0; r < _rowCosts.Length && lines < 25; r++)
+            {
+                int x = r * perRow;
+                if (x < First || _rowCosts[r] == null)
+                    continue;
+                for (; scanned < x; scanned++)
+                {
+                    if (layout[scanned] >= 0)
+                        lastPlaced = layout[scanned];
+                }
+
+                int y = lastPlaced + 1, k = y - x - offMin;
+                float search = k >= 0 && k < _size ? _rowCosts[r][k] : NoPath;
+                double prefix = LayoutCost(layout, First, x);
+                if (search >= NoPath)
+                {
+                    log($"DP check: row {r}: the layout is at y − x {y - x}, which the search never reached " +
+                        $"(layout so far {prefix / unit:0.0} units)");
+                    lines++;
+                    previous = double.NaN;
+                    continue;
+                }
+
+                double difference = (search - prefix) / unit;
+                if (double.IsNaN(previous) || Math.Abs(difference - previous) > 2)
+                {
+                    log($"DP check: row {r}, y − x {y - x}: search {search / unit:0.0}, layout so far " +
+                        $"{prefix / unit:0.0} units (search − layout {difference:+0.0;-0.0})");
+                    lines++;
+                    previous = difference;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Diagnostics: makes the next <see cref="Run"/> follow <paramref name="layout"/> column by column. At every
+        /// position the layout is in one state (x, y); the cheapest cost the search has there is compared with the
+        /// layout's cost so far. Logs where the difference changes by more than 2 units (up to 30 lines), with the
+        /// last edits of the search's cheapest path in that state: a path cheaper than the layout so far that takes
+        /// its state shows how the layout's path was dropped.
+        /// </summary>
+        public void Trace(int[] layout, Action<string> log)
+        {
+            _traceLayout = layout;
+            _tracePrefix = new double[positions];
+            LayoutCost(layout, First, positions, _tracePrefix);
+            _traceLog = log;
+            _traceScan = First;
+            _traceY = First;
+            _traceLines = 0;
+            _traceLogged = double.NaN;
+        }
+
+        private void TraceAt(DpColumn cur, int x)
+        {
+            var layout = _traceLayout!;
+            for (; _traceScan < x; _traceScan++)
+            {
+                if (layout[_traceScan] >= 0)
+                    _traceY = layout[_traceScan] + 1;
+            }
+
+            if (_traceLines >= 30)
+                return;
+            int k = _traceY - x - offMin;
+            float best = NoPath;
+            int bestNode = -1, bestLayer = -1;
+            if (k >= 0 && k < _size)
+            {
+                for (int l = 0; l < 3; l++)
+                {
+                    for (int i = k * cur.Slots; i < (k + 1) * cur.Slots; i++)
+                    {
+                        if (cur.Cost[l][i] < best)
+                        {
+                            best = cur.Cost[l][i];
+                            bestNode = cur.Node[l][i];
+                            bestLayer = l;
+                        }
+                    }
+                }
+            }
+
+            double expected = x > First ? _tracePrefix![x - 1] : 0;
+            string where = $"row {x / perRow} column {x % perRow}, y − x {_traceY - x}";
+            if (best >= NoPath)
+            {
+                if (!double.IsNaN(_traceLogged) || _traceLines == 0)
+                {
+                    _traceLog!($"DP trace: {where}: no path in the layout's state (layout so far {expected / unit:0.0} units)");
+                    _traceLines++;
+                }
+
+                _traceLogged = double.NaN;
+                return;
+            }
+
+            double difference = (best - expected) / unit;
+            if (!double.IsNaN(_traceLogged) && Math.Abs(difference - _traceLogged) <= 2)
+                return;
+            string layer = bestLayer switch { LayerPlaced => "placed", LayerInserted => "inserted", _ => "removed" };
+            _traceLog!($"DP trace: {where}: search {best / unit:0.0}, layout so far {expected / unit:0.0} units " +
+                       $"(search − layout {difference:+0.0;-0.0}); search's path ({layer}): {Describe(bestNode)}; " +
+                       $"layout: {DescribeLayout(layout, x)}");
+            _traceLines++;
+            _traceLogged = difference;
+        }
+
+        /// <summary>The last few edits of the path ending in record <paramref name="node"/>, newest first, runs merged.</summary>
+        private string Describe(int node)
+        {
+            var parts = new List<string>();
+            int walked = 0;
+            while (node >= 0 && parts.Count < 5 && walked < 50000)
+            {
+                var n = _nodes[node];
+                int parentOffset = n.Parent >= 0 ? _nodes[n.Parent].Offset : 0;
+                if (n.Insert)
+                {
+                    int end = n.Position, count = 0;
+                    bool gap = n.Gap;
+                    while (node >= 0 && _nodes[node].Insert && _nodes[node].Gap == gap &&
+                           _nodes[node].Position == end - count && walked < 50000)
+                    {
+                        count += _nodes[node].Count;
+                        walked++;
+                        node = _nodes[node].Parent;
+                    }
+
+                    parts.Add($"{count} {(gap ? "gap " : "")}blanks to {end / perRow}:{end % perRow}");
+                    continue;
+                }
+
+                parts.Add($"{n.Offset - parentOffset} removed at {n.Position / perRow}:{n.Position % perRow}");
+                walked++;
+                node = n.Parent;
+            }
+
+            return parts.Count == 0 ? "no edits" : string.Join(", ", parts);
+        }
+
+        /// <summary>The layout's last few edits before position <paramref name="x"/>, newest first.</summary>
+        private string DescribeLayout(int[] layout, int x)
+        {
+            var parts = new List<string>();
+            int p = x - 1;
+            while (p >= First && parts.Count < 5)
+            {
+                if (layout[p] < 0)
+                {
+                    int end = p;
+                    bool gap = layout[p] == GapBlank;
+                    while (p >= First && layout[p] < 0 && (layout[p] == GapBlank) == gap)
+                        p--;
+                    parts.Add($"{end - p} {(gap ? "gap " : "")}blanks to {end / perRow}:{end % perRow}");
+                    continue;
+                }
+
+                int q = p - 1;
+                while (q >= First && layout[q] < 0)
+                    q--;
+                int before = q >= First ? layout[q] : First - 1;
+                if (layout[p] - before > 1)
+                    parts.Add($"{layout[p] - before - 1} removed at {p / perRow}:{p % perRow}");
+                p--;
+            }
+
+            return parts.Count == 0 ? "no edits" : string.Join(", ", parts);
+        }
+
+        /// <summary>Runs of at least a row of blanks (start, end exclusive), not at the end of the picture.</summary>
+        private List<(int Start, int End)> TallBlankRuns(int[] placed)
+        {
+            var runs = new List<(int, int)>();
+            for (int x = First; x < positions;)
+            {
+                if (placed[x] >= 0)
+                {
+                    x++;
+                    continue;
+                }
+
+                int start = x;
+                while (x < positions && placed[x] < 0)
+                    x++;
+                if (x - start >= perRow && x < positions)
+                    runs.Add((start, x));
+            }
+
+            return runs;
+        }
+
+        private int FirstPlacedFrom(int[] placed, int x)
+        {
+            for (; x < positions; x++)
+            {
+                if (placed[x] >= 0)
+                    return placed[x];
+            }
+
+            return -1;
+        }
+
+        /// <summary>A run of blanks before stream MCU <paramref name="next"/>: gap blanks up to that gap's limit, then ordinary ones.</summary>
+        private void FillRun(int[] layout, int start, int count, int next)
+        {
+            int limit = next >= 0 && gapAt != null && next < gapAt.Length ? gapAt[next].Limit : 0;
+            for (int i = 0; i < count; i++)
+                layout[start + i] = i < limit ? GapBlank : -1;
+        }
+
+        /// <summary>
+        /// Keeps only the edit records the paths in <paramref name="cols"/> (and the cheapest path that ran out of
+        /// stream) can still reach, each path completely (the final layout is read from them). Done in place: records
+        /// keep their order, so each moves to the same or a lower index; the arrays are reused, since millions of
+        /// records are made and dropped every row.
         /// </summary>
         private void Compact(DpColumn[] cols)
         {
-            var map = new int[_nodeCount];
-            Array.Fill(map, -2);
+            if (_compactMap.Length < _nodeCount)
+                _compactMap = new int[Math.Max(_nodeCount, _compactMap.Length * 2)];
+            var map = _compactMap;
+            Array.Fill(map, -2, 0, _nodeCount);
+            void Keep(int node)
+            {
+                while (node >= 0 && map[node] == -2)
+                {
+                    map[node] = -1;
+                    node = _nodes[node].Parent;
+                }
+            }
+
             foreach (var col in cols)
             {
                 for (int l = 0; l < 3; l++)
                 {
                     for (int i = 0; i < col.Cost[l].Length; i++)
-                    {
-                        int node = col.Cost[l][i] < NoPath ? col.Node[l][i] : -1;
-                        while (node >= 0 && map[node] == -2)
-                        {
-                            map[node] = -1;
-                            node = _nodes[node].Parent;
-                        }
-                    }
+                        Keep(col.Cost[l][i] < NoPath ? col.Node[l][i] : -1);
                 }
             }
+
+            Keep(_finishedNode);
 
             int kept = 0;
             for (int i = 0; i < _nodeCount; i++)
@@ -1599,12 +2179,12 @@ public sealed partial class JpegDocument
                     map[i] = kept++;
             }
 
-            var nodes = new DpNode[Math.Max(1 << 16, kept * 2)];
+            var nodes = _nodes;
             for (int i = 0; i < _nodeCount; i++)
             {
                 if (map[i] < 0)
                     continue;
-                var node = _nodes[i];
+                var node = nodes[i];
                 node.Parent = node.Parent >= 0 ? map[node.Parent] : -1;
                 node.Jump = node.Jump >= 0 && map[node.Jump] >= 0 ? map[node.Jump] : node.Parent;
                 nodes[map[i]] = node;
@@ -1622,7 +2202,8 @@ public sealed partial class JpegDocument
                 }
             }
 
-            _nodes = nodes;
+            if (_finishedNode >= 0)
+                _finishedNode = map[_finishedNode];
             _nodeCount = kept;
         }
     }
