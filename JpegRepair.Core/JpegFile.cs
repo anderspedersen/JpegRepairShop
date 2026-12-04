@@ -55,6 +55,18 @@ public sealed class JpegFile
     /// <summary>Problems the parser worked around (stray bytes, stray markers, a header found by searching).</summary>
     public IReadOnlyList<string> Warnings => [.. _warnings, .. _scanWarnings];
 
+    /// <summary>
+    /// The part of <see cref="Warnings"/> about finding and reading the header: anything here means the header was
+    /// damaged and worked around (stray bytes or markers, the picture found after foreign data, a header rebuilt).
+    /// </summary>
+    public IReadOnlyList<string> HeaderWarnings => _warnings;
+
+    /// <summary>
+    /// The part of <see cref="Warnings"/> about the image data itself (lost data, damaged markers inside the scan),
+    /// not about finding and reading the header.
+    /// </summary>
+    public IReadOnlyList<string> ScanWarnings => _scanWarnings;
+
     public FrameHeader Frame { get; }
 
     public ScanHeader Scan { get; }
@@ -114,7 +126,8 @@ public sealed class JpegFile
             _scanWarnings.Add($"…and {Entropy.StrayMarkers.Count - maxListed} more damaged marker(s) inside the scan.");
     }
 
-    private string DescribeLostData(FillRun run) => run.Kind switch
+    /// <summary>What a run of lost data holds, for the user, e.g. "4,096 bytes of zeros".</summary>
+    public string DescribeLostData(FillRun run) => run.Kind switch
     {
         LostDataKind.Fill => $"{run.Length:N0} bytes of 0xFF fill",
         LostDataKind.Repeated when Source[run.SourceOffset] == 0 => $"{run.Length:N0} bytes of zeros",
