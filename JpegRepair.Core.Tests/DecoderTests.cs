@@ -127,6 +127,155 @@ public class DecoderTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Intact_file_decodes_cleanly(bool withRestartMarkers)
+    {
+        var data = TestFiles.Read(withRestartMarkers ? TestFiles.PhotoWithRestartMarkers : TestFiles.Photo);
+
+        var doc = JpegDocument.Decode(data);
+        Assert.True(doc.DecodedCleanly);
+        Assert.Equal(0, doc.ImpossibleBlockCount);
+        Assert.True(doc.LooksReEncoded);
+    }
+
+    [Fact]
+    public void Clean_decode_with_a_dc_step_is_not_taken_for_re_encoded()
+    {
+        // A bit flip in a DC difference decodes without an error, but shifts every block after it of that component.
+        // Simulated on the coefficients: take the luminance 300 levels down from MCU 100 on and write the file again.
+        var data = TestFiles.Read(TestFiles.Photo);
+        var file = JpegFile.Parse(data);
+        var scan = ScanDecoder.Decode(file);
+        float q = file.GetQuantizationTable(file.Frame.Components[0].QuantTableId)!.Values[0];
+        short step = (short)Math.Ceiling(-300 * 8 / q);
+        for (int m = 100; m < file.Frame.McuCount; m++)
+            for (int b = 0; b < scan.Layout.BlocksPerMcu; b++)
+                if (scan.Layout.Blocks[b].ComponentIndex == 0)
+                    scan.GetBlock(m, b)[0] += step;
+
+        var stepped = JpegWriter.Write(file, ScanEncoder.Encode(file, scan.Layout, scan.Coefficients));
+        var doc = JpegDocument.Decode(stepped);
+
+        Assert.True(doc.DecodedCleanly);
+        Assert.True(doc.ImpossibleBlockCount > 1000);
+        Assert.False(doc.LooksReEncoded);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Truncated_file_is_recognised(bool withRestartMarkers)
+    {
+        var data = TestFiles.Read(withRestartMarkers ? TestFiles.PhotoWithRestartMarkers : TestFiles.Photo);
+        int cut = JpegFile.Parse(data).ScanDataOffset + (data.Length - JpegFile.Parse(data).ScanDataOffset) / 2;
+
+        var doc = JpegDocument.Decode(data[..cut]);
+
+        Assert.False(doc.DecodedCleanly);
+        Assert.False(doc.LooksReEncoded);
+        Assert.True(doc.LooksTruncated);
+        Assert.InRange(doc.TruncatedAfter!.Value, doc.Frame.McuCount / 4, doc.Frame.McuCount - 1);
+        Assert.Equal(doc.Scan.CountWithStatus(McuStatus.Ok), doc.TruncatedAfter);
+    }
+
+    [Fact]
+    public void Truncated_file_after_foreign_data_is_recognised()
+    {
+        // e4b5643e: 5 MB of another file's data before the picture, and the picture's end is missing.
+        var data = TestFiles.Read(TestFiles.Photo);
+        int cut = JpegFile.Parse(data).ScanDataOffset + (data.Length - JpegFile.Parse(data).ScanDataOffset) / 2;
+        byte[] file = [.. new byte[8192], .. data[..cut]];
+
+        var doc = JpegDocument.Decode(file);
+
+        Assert.NotEmpty(doc.File.Warnings); // the picture starts at offset 8192
+        Assert.True(doc.LooksTruncated);
+    }
+
+    [Fact]
+    public void Truncated_file_followed_by_foreign_data_is_recognised()
+    {
+        // 51a4f487: the picture data stops at a cluster boundary and 15 clusters of another file's data follow.
+        var data = TestFiles.Read(TestFiles.Photo);
+        int cut = JpegFile.Parse(data).ScanDataOffset + (data.Length - JpegFile.Parse(data).ScanDataOffset) / 2;
+        cut -= cut % 4096;
+        var random = new Random(7);
+        var foreign = new byte[4 * 4096];
+        random.NextBytes(foreign);
+        for (int i = 0; i + 1 < foreign.Length; i++)
+            if (foreign[i] == 0xFF && foreign[i + 1] == Markers.EOI)
+                foreign[i + 1] = 0x9D; // an EOI in it would end the scan early, which is another case
+        byte[] file = [.. data[..cut], .. foreign];
+
+        var doc = JpegDocument.Decode(file);
+
+        Assert.NotEmpty(doc.File.ScanWarnings); // the foreign data is reported as lost data
+        Assert.True(doc.LooksTruncated);
+        Assert.NotEmpty(doc.TruncationJunk);
+    }
+
+    [Fact]
+    public void Truncated_file_followed_by_zeros_is_recognised()
+    {
+        var data = TestFiles.Read(TestFiles.Photo);
+        int cut = JpegFile.Parse(data).ScanDataOffset + (data.Length - JpegFile.Parse(data).ScanDataOffset) / 2;
+        byte[] file = [.. data[..cut], .. new byte[3000]];
+
+        var doc = JpegDocument.Decode(file);
+
+        Assert.True(doc.LooksTruncated);
+        Assert.Single(doc.TruncationJunk);
+    }
+
+    [Fact]
+    public void Lost_data_in_the_middle_is_not_a_truncation()
+    {
+        var data = TestFiles.Read(TestFiles.Photo);
+        int at = JpegFile.Parse(data).ScanDataOffset + 100_000;
+        int cut = at + 100_000;
+        byte[] file = [.. data[..at], .. new byte[4096], .. data[at..cut]];
+
+        var doc = JpegDocument.Decode(file);
+
+        Assert.Null(doc.TruncatedAfter);
+        Assert.Empty(doc.TruncationJunk);
+    }
+
+    [Fact]
+    public void Intact_file_is_not_truncated()
+    {
+        var doc = JpegDocument.Decode(TestFiles.Read(TestFiles.Photo));
+
+        Assert.Null(doc.TruncatedAfter);
+        Assert.False(doc.LooksTruncated);
+    }
+
+    [Fact]
+    public void Damaged_and_truncated_file_is_not_taken_for_only_truncated()
+    {
+        var data = TestFiles.Read(TestFiles.Photo);
+        int at = JpegFile.Parse(data).ScanDataOffset + 100_000;
+        byte[] damaged = [.. data[..at], .. new byte[512].Select((_, i) => (byte)(i * 37 + 11)), .. data[at..]];
+        int cut = at + (damaged.Length - at) / 2;
+
+        var doc = JpegDocument.Decode(damaged[..cut]);
+
+        Assert.Null(doc.TruncatedAfter);
+        Assert.False(doc.LooksTruncated);
+    }
+
+    [Fact]
+    public void Damaged_file_does_not_decode_cleanly()
+    {
+        var data = TestFiles.Read(TestFiles.Photo);
+        int at = JpegFile.Parse(data).ScanDataOffset + 100_000;
+        byte[] damaged = [.. data[..at], .. new byte[512].Select((_, i) => (byte)(i * 37 + 11)), .. data[at..]];
+
+        Assert.False(JpegDocument.Decode(damaged).DecodedCleanly);
+    }
+
     [Fact]
     public void Garbage_before_a_marker_is_skipped_with_a_warning()
     {

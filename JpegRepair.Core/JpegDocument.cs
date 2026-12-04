@@ -86,7 +86,6 @@ public sealed partial class JpegDocument : IMcuSource
         File = file;
         Scan = scan;
         Layout = scan.Layout;
-
         _mcus = new List<McuEntry>(scan.Mcus.Length + 16);
         for (int i = 0; i < scan.Mcus.Length; i++)
         {
@@ -117,6 +116,89 @@ public sealed partial class JpegDocument : IMcuSource
         }
 
         Renderer = new JpegRenderer(file, Layout, this);
+
+        DecodedCleanly = file.Warnings.Count == 0 && scan.Issues.Count == 0 && scan.OverflowCount == 0 &&
+                         scan.Mcus.All(m => m.Status == McuStatus.Ok);
+        ImpossibleBlockCount = CountImpossibleBlocks(scan);
+        TruncatedAfter = FindCleanTruncation(file, scan);
+    }
+
+    /// <summary>
+    /// The number of MCUs decoded if the data simply stops before the picture is complete, with no other sign of
+    /// damage before that point (see <see cref="TruncatedAfter"/>); null otherwise.
+    /// </summary>
+    private static int? FindCleanTruncation(JpegFile file, ScanDecodeResult scan)
+    {
+        // Header warnings don't count: however the header was found (e.g. a picture starting after foreign data,
+        // e4b5643e), a decode without errors up to the end shows the data is right and the rest simply isn't there.
+        // Lost data (fill, zeros, another file's data) counts only where it runs to the end of the scan data: the
+        // picture data stops there just the same (51a4f487: 15 clusters of foreign data to the end of the file).
+        var entropy = file.Entropy;
+        if (entropy.StrayMarkers.Count > 0 || scan.OverflowCount > 0)
+            return null;
+        if (entropy.FillRuns.Any(r => !IsAtEnd(r, entropy)))
+            return null;
+
+        var mcus = scan.Mcus;
+        int end = mcus.Length;
+        while (end > 0 && mcus[end - 1].Status == McuStatus.Missing)
+            end--;
+        if (end == mcus.Length)
+            return null; // complete
+
+        // The data may stop in the middle of the last MCU: it is then corrupt (read on with zero bits).
+        int decoded = end > 0 && mcus[end - 1].Status == McuStatus.Corrupt ? end - 1 : end;
+        if (decoded == 0)
+            return null;
+        for (int i = 0; i < decoded; i++)
+        {
+            if (mcus[i].Status != McuStatus.Ok)
+                return null;
+        }
+
+        // Only the end itself may be reported ("scan data ends after …", the cut MCU). A summary line (-1)
+        // means there were many problems.
+        foreach (var issue in scan.Issues)
+        {
+            if (issue.McuIndex < decoded)
+                return null;
+        }
+
+        return decoded;
+    }
+
+    // A run of lost data with no picture data after it. A run of 0xFF fill at the very end of the file leaves its
+    // last 0xFF behind as a data byte (see EntropyData.Extract).
+    private static bool IsAtEnd(FillRun run, EntropyData entropy) => run.ByteIndex >= entropy.Bytes.Length - 1;
+
+    // More blocks than this with an impossible average level: the original stream is damaged (see LooksReEncoded
+    // and LooksTruncated).
+    private const int MaxImpossibleBlocksIfReEncoded = 64;
+
+    /// <summary>
+    /// Counts the blocks of the original decode whose average level (DC · q / 8 + 128) lies clearly outside 0–255.
+    /// An encoder starts from pixels in 0–255, so its blocks can only stray by the DC rounding (q / 16); far outside
+    /// means a DC step from damage that the decoder didn't notice (codes that stayed in step).
+    /// </summary>
+    private int CountImpossibleBlocks(ScanDecodeResult scan)
+    {
+        int count = 0;
+        int mcus = Math.Min(scan.Mcus.Length, Frame.McuCount);
+        for (int b = 0; b < Layout.BlocksPerMcu; b++)
+        {
+            float q = _quant[Layout.Blocks[b].ComponentIndex][0];
+            float margin = Math.Max(16f, q);
+            for (int m = 0; m < mcus; m++)
+            {
+                if (scan.Mcus[m].Status != McuStatus.Ok)
+                    continue;
+                float level = scan.GetBlock(m, b)[0] * q / 8f + 128f;
+                if (level < -margin || level > 255f + margin)
+                    count++;
+            }
+        }
+
+        return count;
     }
 
     /// <summary>Raised after every edit, undo and redo. The argument is the first MCU index whose content changed.</summary>
@@ -131,6 +213,47 @@ public sealed partial class JpegDocument : IMcuSource
     public ScanDecodeResult Scan { get; }
 
     public McuLayout Layout { get; }
+
+    /// <summary>
+    /// True if the file decoded without a single surprise: no header or scan warnings, no decode errors, every MCU
+    /// of the frame decoded and no data left over. Describes the original decode; not affected by edits.
+    /// Damage can still be there: bit errors whose codes stay in step decode without an error (see <see cref="LooksReEncoded"/>).
+    /// </summary>
+    public bool DecodedCleanly { get; }
+
+    /// <summary>
+    /// Blocks of the original decode whose average level is far outside 0–255, which no encoder produces: evidence of
+    /// a DC step from damage in this very stream. Not affected by edits.
+    /// </summary>
+    public int ImpossibleBlockCount { get; }
+
+    /// <summary>
+    /// The file decoded cleanly and its levels are all possible: if the picture looks damaged, it was most likely
+    /// re-encoded (saved again by an editor or viewer) after it was damaged, and can't be repaired well.
+    /// A file damaged without being re-encoded can also decode cleanly, but then a DC step usually takes many blocks
+    /// out of range (e.g. e0ac0c5a: half of all blocks), so it doesn't count.
+    /// </summary>
+    public bool LooksReEncoded => DecodedCleanly && ImpossibleBlockCount <= MaxImpossibleBlocksIfReEncoded;
+
+    /// <summary>
+    /// If the picture data simply stops before the picture is complete, with no decode errors or warnings about the
+    /// image data before that point (header warnings don't count): the number of MCUs decoded (the cut MCU, if the data stopped inside one, isn't counted).
+    /// Null if the picture is complete or anything else is wrong. Describes the original decode; not affected by edits.
+    /// </summary>
+    public int? TruncatedAfter { get; }
+
+    /// <summary>
+    /// For a truncated file (<see cref="TruncatedAfter"/>): the lost data (fill, zeros, another file's data) that follows
+    /// the end of the picture data up to the end of the scan, in file order; empty if the file simply ends.
+    /// </summary>
+    public IReadOnlyList<FillRun> TruncationJunk =>
+        TruncatedAfter == null ? [] : [.. File.Entropy.FillRuns.Where(r => IsAtEnd(r, File.Entropy))];
+
+    /// <summary>
+    /// The file was truncated (see <see cref="TruncatedAfter"/>) and its levels are all possible, so there is no sign of
+    /// damage that the repair tools could fix: the rest of the picture is simply not in the file.
+    /// </summary>
+    public bool LooksTruncated => TruncatedAfter != null && ImpossibleBlockCount <= MaxImpossibleBlocksIfReEncoded;
 
     public FrameHeader Frame => File.Frame;
 

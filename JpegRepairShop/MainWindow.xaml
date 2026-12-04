@@ -238,6 +238,38 @@
                                  Section="{Binding ShownSection}" />
             <controls:McuOverlay Target="{Binding ElementName=ImageView}" />
 
+            <!-- Sticky warnings over the top of the picture, for what the user must not miss: a repaired header, a file that
+                 decoded without any problems (probably re-encoded after it was damaged), or data that simply stops (truncated).
+                 Each stays until closed; all are cleared when another file is opened. -->
+            <ItemsControl ItemsSource="{Binding Banners}" VerticalAlignment="Top" HorizontalAlignment="Stretch"
+                          MaxWidth="900" Margin="12,10,12,0" Focusable="False">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="{x:Type vm:DecodeBanner}">
+                        <Border Margin="0,0,0,8" Padding="12,10,6,10" CornerRadius="6"
+                                Background="#F2FFF4CE" BorderBrush="#FFD9A400" BorderThickness="1">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.35" />
+                            </Border.Effect>
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Left" Text="&#xE7BA;" FontFamily="{StaticResource IconFont}" FontSize="20"
+                                           Foreground="#FF9D5D00" VerticalAlignment="Top" Margin="0,1,10,0" />
+                                <Button DockPanel.Dock="Right" Content="&#xE711;"
+                                        Command="{Binding DataContext.DismissBannerCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                        CommandParameter="{Binding}"
+                                        Style="{StaticResource IconOnlyButton}" FontSize="12" VerticalAlignment="Top" Margin="8,0,0,0"
+                                        Foreground="#FF5C4400" ToolTip="Close this warning" AutomationProperties.Name="Close warning" />
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Title}"
+                                               FontWeight="SemiBold" Foreground="#FF3D2E00" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding Text}" Foreground="#FF3D2E00"
+                                               TextWrapping="Wrap" Margin="0,3,0,0" LineHeight="18" />
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
             <StackPanel Visibility="{Binding ShowWelcome, Converter={StaticResource BoolToVisibility}}"
                         HorizontalAlignment="Center" VerticalAlignment="Center">
                 <TextBlock Text="Open a JPEG file, or drop one here."

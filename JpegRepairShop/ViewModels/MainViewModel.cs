@@ -15,6 +15,9 @@ public sealed record IssueItem(int McuIndex, string Message)
     public string Location => McuIndex < 0 ? "File" : $"MCU {McuIndex}";
 }
 
+/// <summary>A warning shown in a banner over the top of the picture until it is closed.</summary>
+public sealed record DecodeBanner(string Title, string Text);
+
 /// <summary>
 /// One colour channel (Y, Cb or Cr) in the DC editor: the DC values of the selected MCU's blocks for that
 /// channel, how far they were moved from the decoded values, and commands to move them from the selected
@@ -145,6 +148,67 @@ public sealed partial class MainViewModel : ObservableObject
     private RecoveryWindow? _recoveryWindow;
 
     public ObservableCollection<IssueItem> Issues { get; } = [];
+
+    /// <summary>
+    /// Banners over the picture for what the user must not miss: the header was repaired, the file decoded without
+    /// any problems (<see cref="JpegDocument.LooksReEncoded"/>), or its data simply stops
+    /// (<see cref="JpegDocument.LooksTruncated"/>). Each stays until closed; all are cleared when another file is opened.
+    /// </summary>
+    public ObservableCollection<DecodeBanner> Banners { get; } = [];
+
+    private const string HeaderRepairedTitle = "The header of this file was damaged and has been repaired";
+
+    private const string HeaderExplanation =
+        "The header is the part before the image data that describes the picture size, colour layout and compression tables. ";
+
+    private static string HeaderRepairedText(IReadOnlyList<string> warnings) =>
+        HeaderExplanation + "It was damaged, and was worked around so the picture could be decoded:\n" +
+        string.Join("\n", warnings.Select(w => "•  " + w)) + "\n" +
+        "The picture is shown with the repaired header. Other programs may not open the file as it is, or may show " +
+        "something else (such as a small embedded preview). Save the picture to keep the repair.";
+
+    private const string HeaderRebuiltText =
+        HeaderExplanation + "It was damaged or missing and was rebuilt: missing tables and the picture layout were guessed " +
+        "where they didn't survive, so the colours or the size may be off. The details are listed under Problems. " +
+        "Save the picture to keep the repair.";
+
+    private const string ReEncodedTitle = "This file has no decoding errors — it may have been re-encoded";
+
+    private const string ReEncodedText =
+        "No errors were found while decoding this file: every MCU decoded and no data was left over. " +
+        "If the picture still looks damaged, it was probably re-encoded (saved again by an editor, viewer or app) " +
+        "after the damage happened. Re-encoding bakes the damage into the picture: colour information is lost, " +
+        "shifted or garbage MCUs are stored as if they were real picture content, and their boundaries may no longer " +
+        "line up with the MCU grid. The repair tools then have little to work with, so results are usually poor. " +
+        "If you have an older copy of the file, try that one instead.";
+
+    private const string TruncatedTitle = "This file is truncated — the rest of the picture isn't in it";
+
+    private static string TruncatedText(JpegDocument doc)
+    {
+        var frame = doc.Frame;
+        int decoded = doc.TruncatedAfter!.Value;
+        string text =
+            $"The first {decoded:N0} of {frame.McuCount:N0} MCUs decode without errors (up to row " +
+            $"{(decoded - 1) / frame.McusPerRow + 1} of {frame.McuRows}, {100.0 * decoded / frame.McuCount:0}% of the picture), " +
+            "and then the picture data simply stops. ";
+        var junk = doc.TruncationJunk;
+        if (junk.Count > 0)
+            text += $"The rest of the file holds no picture data ({string.Join(", ", junk.Select(doc.File.DescribeLostData))}): " +
+                    "the clusters that held the rest of the picture were lost, and what is stored there now was written in their place. ";
+        else
+            text += "The file was probably truncated: an interrupted download, copy or upload, a full disk, or a file " +
+                    "recovered from a damaged drive with only its first part. ";
+        return text + "The rest of the picture is shown grey. It isn't damaged but absent, so the repair tools can't bring it " +
+               "back. If you have another copy of the file, check whether it is complete.";
+    }
+
+    [RelayCommand]
+    private void DismissBanner(DecodeBanner? banner)
+    {
+        if (banner != null)
+            Banners.Remove(banner);
+    }
 
     public bool HasErrorDetail => !string.IsNullOrEmpty(ErrorDetail);
 
@@ -784,6 +848,10 @@ public sealed partial class MainViewModel : ObservableObject
             newValue.Changed += OnDocumentEdited;
             newValue.MarksChanged += OnMarksChanged;
         }
+        else
+        {
+            Banners.Clear();
+        }
 
 
         DcChannels.Clear();
@@ -821,6 +889,7 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task LoadAsync(string path)
     {
         IsBusy = true;
+        Banners.Clear();
         SelectedIssue = null;
         SelectedMcu = -1;
         HoverMcu = -1;
@@ -895,10 +964,26 @@ public sealed partial class MainViewModel : ObservableObject
         Issues.Clear();
         foreach (var note in notes)
             Issues.Add(new IssueItem(-1, note));
+        // Notes come with a header rebuilt by header recovery (tables and layout possibly guessed).
+        bool headerRebuilt = Issues.Count > 0;
         foreach (var warning in doc.File.Warnings)
             Issues.Add(new IssueItem(-1, warning));
         foreach (var issue in doc.Scan.Issues)
             Issues.Add(new IssueItem(issue.McuIndex, issue.Message));
+
+        // A repaired header is always reported. It rules out the re-encoded warning (a damaged header means damage
+        // after the last save; LooksReEncoded also requires no warnings). A truncation is still reported, except
+        // after header recovery, whose decode can't be trusted that far.
+        Banners.Clear();
+        if (headerRebuilt)
+            Banners.Add(new DecodeBanner(HeaderRepairedTitle, HeaderRebuiltText));
+        else if (doc.File.HeaderWarnings.Count > 0)
+            Banners.Add(new DecodeBanner(HeaderRepairedTitle, HeaderRepairedText(doc.File.HeaderWarnings)));
+        else if (doc.LooksReEncoded)
+            Banners.Add(new DecodeBanner(ReEncodedTitle, ReEncodedText));
+
+        if (!headerRebuilt && doc.LooksTruncated)
+            Banners.Add(new DecodeBanner(TruncatedTitle, TruncatedText(doc)));
         OnPropertyChanged(nameof(Title));
     }
 
