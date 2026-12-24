@@ -20,29 +20,28 @@ public partial class FixAllWindow : Window
     private TaskCompletionSource? _question; // set while asking whether to restart with another speed
     private bool _settingSpeed;
     private FixAllSpeed _runningSpeed;
-    private bool _runningUsePreview = true;
+    private bool _runningIgnorePreviews;
 
     public FixAllWindow()
     {
         InitializeComponent();
         // Developer setting: only in builds with the performance log.
-        PreviewCheck.Visibility = PerfLog.Enabled ? Visibility.Visible : Visibility.Collapsed;
-        UsePreview = true;
+        IgnorePreviewsCheck.Visibility = PerfLog.Enabled ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>
-    /// Whether Fix all may use embedded previews (developer setting, see <see cref="PerfLog.Enabled"/>; always true in
-    /// other builds). Setting it doesn't ask anything (for the value to start with).
+    /// Whether Fix all leaves embedded previews unused (developer setting, see <see cref="PerfLog.Enabled"/>; always
+    /// false in other builds). Setting it doesn't ask anything (for the value to start with).
     /// </summary>
-    public bool UsePreview
+    public bool IgnorePreviews
     {
-        get => !PerfLog.Enabled || PreviewCheck.IsChecked == true;
+        get => PerfLog.Enabled && IgnorePreviewsCheck.IsChecked == true;
         set
         {
             _settingSpeed = true;
-            PreviewCheck.IsChecked = value;
+            IgnorePreviewsCheck.IsChecked = value;
             _settingSpeed = false;
-            _runningUsePreview = value;
+            _runningIgnorePreviews = value;
         }
     }
 
@@ -82,7 +81,7 @@ public partial class FixAllWindow : Window
         Gate = new WorkGate();
         RestartRequested = false;
         _runningSpeed = Speed;
-        _runningUsePreview = UsePreview;
+        _runningIgnorePreviews = IgnorePreviews;
         _paused = null;
         PauseButton.Content = "Pause";
         PauseButton.IsEnabled = true;
@@ -104,13 +103,13 @@ public partial class FixAllWindow : Window
             Speed = _runningSpeed;
     }
 
-    private void OnPreviewChanged(object sender, RoutedEventArgs e)
+    private void OnIgnorePreviewsChanged(object sender, RoutedEventArgs e)
     {
-        if (_settingSpeed || _finished || UsePreview == _runningUsePreview)
+        if (_settingSpeed || _finished || IgnorePreviews == _runningIgnorePreviews)
             return;
 
-        if (!AskRestart(UsePreview ? "Start Fix all again using embedded previews?" : "Start Fix all again without embedded previews?"))
-            UsePreview = _runningUsePreview;
+        if (!AskRestart(IgnorePreviews ? "Start Fix all again without embedded previews?" : "Start Fix all again using embedded previews?"))
+            IgnorePreviews = _runningIgnorePreviews;
     }
 
     /// <summary>Asks whether to restart with the changed setting; on yes, stops the run for a restart.</summary>
@@ -137,7 +136,7 @@ public partial class FixAllWindow : Window
         FastRadio.IsEnabled = enabled;
         SlowRadio.IsEnabled = enabled;
         VerySlowRadio.IsEnabled = enabled;
-        PreviewCheck.IsEnabled = enabled;
+        IgnorePreviewsCheck.IsEnabled = enabled;
     }
 
     public CancellationToken Token => Gate.Token;
