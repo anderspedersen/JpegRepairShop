@@ -61,7 +61,8 @@ public sealed class ThumbnailReference
 /// after the scan (MPF previews), and before the picture's own header when that was found further into the file
 /// (damaged start: the EXIF block around a thumbnail can be unreadable while the thumbnail survives; there its end
 /// marker may be lost too, so it is taken to run up to the picture's header). They must be smaller than the picture
-/// itself, and they are decoded; one with more than <see cref="PreviewMaxDamaged"/> of its MCUs damaged is not used. A camera makes its preview by
+/// itself, and they are decoded; one with more than <see cref="PreviewMaxDamaged"/> of its MCUs damaged is not used, and
+/// neither is the gain map of an HDR photo (<see cref="IsGainMap"/>) or a grey one in a colour photo. A camera makes its preview by
 /// scaling the whole picture down, keeping the aspect ratio, so the picture is taken to be fitted inside the preview
 /// (letterboxed if the shapes differ) or, failing that, to fill it (cropped). Whether a preview really shows this
 /// picture is checked on the stream itself, which may be damaged from its first MCU on: for each of up to
@@ -363,6 +364,25 @@ public sealed partial class JpegDocument
         return -1;
     }
 
+    /// <summary>
+    /// Whether an embedded picture is the gain map of an HDR photo: its own header says so, in the XMP namespace of
+    /// Ultra HDR / Adobe gain maps ("hdrgm") or an ISO 21496-1 segment. It resembles the photo's brightness closely
+    /// enough to pass for a preview.
+    /// </summary>
+    private static bool IsGainMap(byte[] data, JpegFile file)
+    {
+        foreach (var segment in file.Segments)
+        {
+            if (segment.Marker is not (0xE1 or 0xE2))
+                continue;
+            var bytes = data.AsSpan(segment.Offset, segment.Length);
+            if (bytes.IndexOf("hdrgm"u8) >= 0 || bytes.IndexOf("urn:iso:std:iso:ts:21496"u8) >= 0)
+                return true;
+        }
+
+        return false;
+    }
+
     /// <summary>Decodes a preview into planes Y, Cb, Cr (or Y alone for a greyscale picture), or null if it can't be used.</summary>
     private float[][]? DecodePreview(byte[] data, out int width, out int height)
     {
@@ -382,6 +402,8 @@ public sealed partial class JpegDocument
                     damaged++;
             }
 
+            if (IsGainMap(data, file) || (Frame.Components.Count > 1 && file.Frame.Components.Count == 1))
+                return null;    // the grey check is for maps without a label (gain or depth)
             if (damaged > count * PreviewMaxDamaged)
                 return null;    // a damaged preview would show wrong colours just where they are needed
             bgra = new JpegRenderer(file, scan.Layout, scan).RenderBgra();

@@ -87,6 +87,13 @@ public sealed class JpegFile
     public EntropyData Entropy { get; private set; }
 
     /// <summary>
+    /// Where the scan data read past an end marker begins (<see cref="TryContinuePastEndMarker"/>): the de-stuffed length
+    /// of the scan up to the first marker that was read past, or null. MCUs decoded from there on are what follows the
+    /// picture's end in the file (a trailer, the next embedded picture), unless the marker was itself damage.
+    /// </summary>
+    public int? ContinuedPastEndByte { get; private set; }
+
+    /// <summary>
     /// Called when the picture ran out of data before it was complete. If the scan was ended by a marker that has
     /// more real data after it (not another image, not padding), that marker is treated as damaged data and the
     /// scan is extracted again, reading past it. Returns false if there is nothing to continue with.
@@ -107,6 +114,7 @@ public sealed class JpegFile
         if (rest[data] == Markers.SOI && data > 0 && rest[data - 1] == 0xFF)
             return false; // another image follows, possibly after padding (e.g. a multi-picture JPEG): the scan really ended
 
+        ContinuedPastEndByte ??= Entropy.Bytes.Length;
         Entropy = EntropyData.Extract(Source, ScanDataOffset, continuePast: after);
         UpdateScanWarnings();
         return true;

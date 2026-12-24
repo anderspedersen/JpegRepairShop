@@ -762,7 +762,7 @@ public static class HeaderRecovery
     /// Tries the candidates in order. With the start known, each decodes from the first bit; otherwise every start
     /// position that decodes <see cref="SyncMcus"/> MCUs is followed. The first that decodes cleanly to the end wins.
     /// If none does (damaged image data), the one that got furthest is used when that can't be chance: it decoded
-    /// half the data, or at least 2,000 MCUs and four times as far as any other.
+    /// at least <see cref="SyncMcus"/> MCUs and half the data, or at least 2,000 MCUs and four times as far as any other.
     /// </summary>
     /// <param name="report">Receives the candidate's index and the share of its search done, 0..1.</param>
     private static (Decoded? Decoded, Candidate? Used) FindLayout(EntropyData entropy, RecoveryPlan plan, List<Candidate> candidates,
@@ -812,8 +812,10 @@ public static class HeaderRecovery
 
         if (best != null)
         {
+            // at least as many MCUs as a searched start must decode: a start at a restart marker isn't searched, and
+            // random bytes that happen to hold FF D0–D7 decode a hundred MCUs or so from there
             long bits = best.EndBit - best.StartBit;
-            if (best.McuCount >= 64 && (bits >= reader.Length / 2 || (best.McuCount >= 2000 && bits >= 4 * secondBits)))
+            if (best.McuCount >= SyncMcus && (bits >= reader.Length / 2 || (best.McuCount >= 2000 && bits >= 4 * secondBits)))
                 return (best, bestCandidate);
         }
 

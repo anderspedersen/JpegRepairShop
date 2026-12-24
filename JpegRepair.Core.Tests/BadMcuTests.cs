@@ -67,18 +67,25 @@ public class BadMcuTests
     [Fact]
     public void Blank_mcus_are_not_reported()
     {
-        var intact = IntactFlags();
+        var intactMap = LoadPhoto().FindBadMcus();
+        var intact = intactMap.BadIndices().ToHashSet();
         var doc = LoadPhoto();
 
         // A blank MCU is marked in blue already; it and the edges to it don't count. Inserting it shifts the rest of
-        // the picture right by one: rows still fit the rows above them, except at the line starts, where the last
-        // MCU of a row now sits next to the first of the next. So only line starts may be added, and the intact
-        // picture's own flags move one step right.
+        // the picture right by one: the rows below still fit the rows above them, except at the line starts, where
+        // the last MCU of a row now sits next to the first of the next. The rest of the blank's own row sits one
+        // column off against the row above, so its top edges may be rugged: an MCU there is flagged only if it has a
+        // rugged edge of its own as well (a sharp detail: rugged in the intact picture too, e.g. 4072 | 4073).
+        // So only line starts and such MCUs may be added, and the intact picture's own flags move one step right.
         doc.InsertBlank(Place);
         var map = doc.FindBadMcus();
+        int rowEnd = (Place / PerRow + 1) * PerRow;
+        bool SharpDetailInShiftedRest(int i) => i > Place && i < rowEnd && intactMap.RuggedEdges(i - 1) != 0;
 
         Assert.False(map.IsBad(Place));
-        Assert.All(map.BadIndices(), i => Assert.True(i % PerRow == 0 || intact.Contains(i - 1), $"MCU {i}"));
+        Assert.All(map.BadIndices(), i =>
+            Assert.True(i % PerRow == 0 || intact.Contains(i - 1) || SharpDetailInShiftedRest(i), $"MCU {i}"));
+        Assert.True(map.BadIndices().Count(SharpDetailInShiftedRest) <= 3);
     }
 
     [Fact]

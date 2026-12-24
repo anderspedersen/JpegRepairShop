@@ -120,4 +120,26 @@ public class ThumbnailTests
         Assert.NotNull(plan.Thumbnail);
         Assert.Empty(plan.Edits);
     }
+
+    /// <summary>
+    /// photo.JPG with its larger preview moved behind the picture, as phones do. With the label of an HDR gain map it
+    /// must be passed over for the small one.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 640)]
+    [InlineData(true, 160)]
+    public void Picture_labelled_as_a_gain_map_is_not_used(bool labelled, int width)
+    {
+        byte[] photo = TestFiles.Read(TestFiles.Photo);
+        int at = (int)JpegDocument.Decode(photo).FindThumbnail()!.SourceOffset;
+        int length = photo.AsSpan(at).IndexOf(new byte[] { 0xFF, 0xD9 }) + 2;
+        byte[] preview = photo[at..(at + length)];
+        photo[at] = photo[at + 1] = 0;
+        byte[] label = "http://ns.adobe.com/xap/1.0/\0<x hdrgm:Version=\"1.0\"/>"u8.ToArray();
+        byte[] segment = labelled ? [0xFF, 0xE1, 0, (byte)(label.Length + 2), .. label] : [];
+
+        var doc = JpegDocument.Decode([.. photo, 0xFF, 0xD8, .. segment, .. preview[2..]]);
+
+        Assert.Equal(width, doc.FindThumbnail()?.Width);
+    }
 }
