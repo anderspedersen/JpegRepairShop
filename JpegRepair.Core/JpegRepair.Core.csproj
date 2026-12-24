@@ -11,4 +11,7 @@
         <InternalsVisibleTo Include="JpegRepair.Core.Tests" />
     </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="GarbageModel.bin" />
+  </ItemGroup>
 </Project>

@@ -125,8 +125,8 @@ public class JunkTests
     [MemberData(nameof(Kinds))]
     public void Lost_cluster_gets_its_blanks_where_the_data_was(string kind)
     {
-        // 8 KiB of junk written over the scan (about 300 MCUs): the reader skips it, so that data is missing and
-        // everything after it is about 3 rows too early until Fix all inserts blanks there.
+        // 8 KiB of junk written over the scan (178 MCUs): the reader skips it, so that data is missing and
+        // everything after it is almost 2 rows too early until Fix all inserts blanks there.
         var original = JpegDocument.Decode(TestFiles.Read(TestFiles.Photo));
         var bytes = TestFiles.Read(TestFiles.Photo);
         const int length = 8192;
@@ -145,7 +145,10 @@ public class JunkTests
 
         var plan = doc.PlanDpFix();
 
-        Assert.InRange(plan.Inserted - plan.Removed, 250, 400);
+        // 178 MCUs were stored there (5776–5953); the estimate from the bytes is 172. The blanks go at the gap, and
+        // no intact MCUs are removed to make room for more of them.
+        Assert.InRange(plan.Inserted, 160, 200);
+        Assert.Equal(0, plan.Removed);
         foreach (var step in plan.Steps)
             doc.ApplyDpStep(step);
         // Rows well below the gap are back in place: same AC coefficients as the intact picture.
